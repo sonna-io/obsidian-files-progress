@@ -1,14 +1,14 @@
-import { ItemView, Keymap, Menu, TFile, TFolder, WorkspaceLeaf, setIcon } from "obsidian";
+import { ItemView, Menu, TFile, TFolder, WorkspaceLeaf, setIcon } from "obsidian";
 import type FilesProgressPlugin from "./main";
 import { PathSelection } from "./selection";
-import {
-	ViewSort,
-	formatManualPercent,
-	isDarkTheme,
-	paletteColor,
-	parentPath,
-	resolveColors,
-} from "./types";
+import { parentPath } from "./types";
+import type { ViewSort } from "./types";
+import { details, matchesNext, percentLabel } from "./metrics";
+import type { Progress, NextFilter } from "./metrics";
+import { Summary } from "./progress-index";
+import { paintBar, Preview, setDetails } from "./presentation";
+import type { Milestone } from "./presentation";
+import { DetailModal } from "./modals";
 
 export const VIEW_TYPE_PROGRESS = "files-progress-view";
 
@@ -23,11 +23,29 @@ const SORT_OPTIONS: Record<ViewSort, string> = {
 
 interface Row {
 	file: TFile;
-	count: number;
-	target: number;
-	ratio: number;
-	manualPercent?: number;
+	progress: Progress;
 }
+
+interface Group {
+	key: string;
+	summary: Summary;
+	rows: Row[];
+}
+
+interface RowNode {
+	el: HTMLElement;
+	track: HTMLElement;
+	progress?: Progress;
+	grouped?: boolean;
+	summary?: Summary;
+}
+
+const NEXT_LABELS: Record<NextFilter, string> = {
+	all: "All",
+	closest: "Closest to goal",
+	over: "Over budget",
+	missing: "Missing a requirement",
+};
 
 interface PathFilter {
 	test: (path: string) => boolean;
@@ -110,6 +128,15 @@ export class ProgressView extends ItemView {
 	private visiblePaths: string[] = [];
 	private statsEl!: HTMLElement;
 	private listEl!: HTMLElement;
+	private sortEl!: HTMLSelectElement;
+	private filter: NextFilter = "all";
+	private filters = new Map<NextFilter, HTMLButtonElement>();
+	private nodes = new Map<string, RowNode>();
+	private navPaths: string[] = [];
+	private cursor = "";
+	private preview!: Preview;
+	private milestones = new Map<string, Milestone>();
+	private repaint = false;
 
 	constructor(leaf: WorkspaceLeaf, plugin: FilesProgressPlugin) {
 		super(leaf);
@@ -137,7 +164,7 @@ export class ProgressView extends ItemView {
 		// Toolbar is built once so background re-renders never steal input focus.
 		const toolbar = el.createDiv({ cls: "ofp-toolbar" });
 
-		const select = toolbar.createEl("select", { cls: "dropdown" });
+		const select = this.sortEl = toolbar.createEl("select", { cls: "dropdown", attr: { "aria-label": "Sort notes" } });
 		for (const [value, label] of Object.entries(SORT_OPTIONS)) {
 			const option = select.createEl("option", { text: label });
 			option.value = value;
@@ -208,243 +235,348 @@ export class ProgressView extends ItemView {
 		makeToggle("whole-word", "Match whole word", () => this.wholeWord, (v) => (this.wholeWord = v));
 		makeToggle("regex", "Use regular expression", () => this.useRegex, (v) => (this.useRegex = v));
 
-		this.statsEl = el.createDiv({ cls: "ofp-stats" });
-		this.listEl = el.createDiv({ cls: "ofp-list" });
+		const next = el.createDiv({ cls: "ofp-next", attr: { role: "group", "aria-label": "Next notes" } });
+		for (const key of Object.keys(NEXT_LABELS) as NextFilter[]) {
+			const btn = next.createEl("button", { cls: "ofp-chip", text: NEXT_LABELS[key] });
+			btn.onclick = () => this.setFilter(this.filter === key ? "all" : key);
+			this.filters.set(key, btn);
+		}
+		this.statsEl = el.createDiv({ cls: "ofp-stats", attr: { role: "status" } });
+		this.listEl = el.createDiv({ cls: "ofp-list", attr: {
+			role: "tree", "aria-label": "Tracked notes", "aria-multiselectable": "true",
+		} });
+		this.preview = new Preview(this.listEl, () => this.plugin.settings.showDetails);
+		this.listEl.onclick = (e) => this.onClick(e);
+		this.listEl.oncontextmenu = (e) => this.onMenu(e);
+		this.listEl.onkeydown = (e) => this.onKey(e);
+		this.registerDomEvent(this.listEl, "focusin", (e) => {
+			const path = this.eventPath(e);
+			if (path) this.setCursor(path);
+		});
 		this.renderList();
 	}
 
 	async onClose() {
 		if (this.renderTimer !== null) this.contentEl.win.clearTimeout(this.renderTimer);
+		this.renderTimer = null;
+		this.preview?.destroy();
+		this.nodes.clear();
+		this.filters.clear();
+		this.milestones.clear();
 	}
 
-	requestRender() {
+	setFilter(filter: NextFilter) {
+		this.filter = filter;
+		this.renderList();
+	}
+
+	requestRender(path?: string, milestone?: Milestone) {
+		if (!this.listEl) return;
+		if (!path) this.repaint = true;
+		if (path && milestone) this.milestones.set(path, milestone);
 		if (this.renderTimer !== null) return;
 		this.renderTimer = this.contentEl.win.setTimeout(() => {
 			this.renderTimer = null;
 			this.renderList();
-		}, 250);
+		}, 120);
 	}
 
-	private collectRows(filter: PathFilter): Row[] {
+	private collectRows(filter: PathFilter) {
 		const rows: Row[] = [];
-		for (const file of this.plugin.app.vault.getMarkdownFiles()) {
-			if (!this.plugin.isIncluded(file.path)) continue;
-			if (!filter.test(file.path)) continue;
-			const count = this.plugin.counts.get(file.path);
-			if (count === undefined) continue;
-			const completion = this.plugin.completionFor(file.path, count);
-			rows.push({ file, count, ...completion });
+		const summary = new Summary();
+		for (const [path, progress] of this.plugin.tracker.index.notes) {
+			if (!filter.test(path) || !matchesNext(progress, this.filter)) continue;
+			const file = this.plugin.app.vault.getAbstractFileByPath(path);
+			if (!(file instanceof TFile)) continue;
+			rows.push({ file, progress });
+			summary.add(progress);
 		}
-		return rows;
+		return { rows, summary };
 	}
 
 	private sortRows(rows: Row[]) {
 		const comparators: Record<ViewSort, (a: Row, b: Row) => number> = {
-			"completion-desc": (a, b) => b.ratio - a.ratio,
-			"completion-asc": (a, b) => a.ratio - b.ratio,
+			"completion-desc": (a, b) => b.progress.ratio - a.progress.ratio,
+			"completion-asc": (a, b) => a.progress.ratio - b.progress.ratio,
 			name: (a, b) => a.file.basename.localeCompare(b.file.basename),
 			path: (a, b) => a.file.path.localeCompare(b.file.path),
-			"chars-desc": (a, b) => b.count - a.count,
+			"chars-desc": (a, b) => b.progress.metrics.chars - a.progress.metrics.chars,
 			"mtime-desc": (a, b) => b.file.stat.mtime - a.file.stat.mtime,
 		};
-		rows.sort(comparators[this.plugin.settings.viewSort]);
+		const sort = this.filter === "closest" ? "completion-desc" : this.plugin.settings.viewSort;
+		rows.sort(comparators[sort]);
+	}
+
+	private buildList(rows: Row[]): (Row | Group)[] {
+		this.sortRows(rows);
+		if (!this.plugin.settings.viewGroupByFolder) return rows;
+		const groups = new Map<string, Group>();
+		for (const row of rows) {
+			const key = parentPath(row.file.path) || "/";
+			const group = groups.get(key) ?? { key, rows: [], summary: new Summary() };
+			group.rows.push(row);
+			group.summary.add(row.progress);
+			groups.set(key, group);
+		}
+		const items: (Row | Group)[] = [];
+		const keys = Array.from(groups.keys());
+		if (this.filter !== "closest") keys.sort((a, b) => a.localeCompare(b));
+		for (const key of keys) {
+			const group = groups.get(key)!;
+			items.push(group);
+			if (!this.collapsedGroups.has(key)) items.push(...group.rows);
+		}
+		return items;
 	}
 
 	private renderList() {
+		if (!this.listEl) return;
 		const filter = buildPathFilter(this.query, {
-			matchCase: this.matchCase,
-			wholeWord: this.wholeWord,
-			useRegex: this.useRegex,
+			matchCase: this.matchCase, wholeWord: this.wholeWord, useRegex: this.useRegex,
 		});
-
-		this.listEl.empty();
-		if (filter.error) {
-			this.statsEl.setText(filter.error);
-			return;
-		}
-
-		const rows = this.collectRows(filter);
-
-		const avg = rows.length
-			? Math.round(
-					(rows.reduce((a, r) => a + Math.min(1, r.ratio), 0) / rows.length) * 100
-			  )
-			: 0;
-		const full = rows.filter((r) => r.ratio >= 1).length;
-		const over = rows.filter((r) => r.ratio > 1).length;
-		this.statsEl.setText(
-			rows.length
-				? `${rows.length} notes · avg ${avg}% · ${full} full · ${over} over target`
-				: ""
-		);
-
-		if (!rows.length) {
-			this.visiblePaths = [];
-			this.selection.prune([]);
-			this.listEl.createDiv({
-				cls: "ofp-empty",
-				text: this.query.trim() ? "No notes match the filter." : "No notes in scope yet.",
-			});
-			return;
-		}
-
-		if (this.plugin.settings.viewGroupByFolder) {
-			const groups = new Map<string, Row[]>();
-			for (const row of rows) {
-				const key = parentPath(row.file.path) || "/";
-				(groups.get(key) ?? groups.set(key, []).get(key)!).push(row);
+		const { rows, summary } = this.collectRows(filter);
+		for (const [key, btn] of this.filters) btn.setAttr("aria-pressed", String(this.filter === key));
+		this.sortEl.disabled = this.filter === "closest";
+		this.sortEl.value = this.sortEl.disabled ? "completion-desc" : this.plugin.settings.viewSort;
+		const stats = summary.details();
+		const count = summary.goals ? " · " + summary.done + " at goal" : "";
+		const over = summary.budgets ? " · " + summary.over + " over budget" : "";
+		const message = filter.error ?? (rows.length ? stats.title + count + over :
+			this.plugin.tracker.scanning ? "Measuring notes…" :
+			this.query.trim() || this.filter !== "all" ? "No notes match this filter." : "No notes in scope yet.");
+		if (this.statsEl.textContent !== message) this.statsEl.setText(message);
+		const items = this.buildList(rows);
+		const focused = this.listEl.doc.activeElement;
+		const active = this.listEl.contains(focused);
+		// Background windows can change activeElement without dispatching focusin.
+		const focusedPath = active ? focused?.closest<HTMLElement>("[data-ofp-path]")?.dataset.ofpPath : undefined;
+		if (focusedPath && focusedPath !== this.cursor) this.setCursor(focusedPath);
+		const oldPosition = this.navPaths.indexOf(this.cursor);
+		this.navPaths = items.map((item) => "file" in item ? item.file.path : item.key);
+		this.visiblePaths = this.navPaths.filter((path) => path !== "/");
+		this.selection.prune(this.visiblePaths);
+		const live = new Set(this.navPaths);
+		for (const [path, node] of this.nodes) {
+			if (!live.has(path)) {
+				node.el.remove();
+				this.nodes.delete(path);
 			}
-			const keys = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
-			this.visiblePaths = [];
-			for (const key of keys) {
-				const groupRows = groups.get(key)!;
-				this.sortRows(groupRows);
-				if (key !== "/") this.visiblePaths.push(key);
-				if (!this.collapsedGroups.has(key)) {
-					this.visiblePaths.push(...groupRows.map((row) => row.file.path));
-				}
-			}
-			this.selection.prune(this.visiblePaths);
-			for (const key of keys) {
-				const groupRows = groups.get(key)!;
-				this.renderGroup(key, groupRows);
-			}
-		} else {
-			this.sortRows(rows);
-			this.visiblePaths = rows.map((row) => row.file.path);
-			this.selection.prune(this.visiblePaths);
-			for (const row of rows) this.renderRow(this.listEl, row, true);
 		}
+		if (!live.has(this.cursor)) {
+			this.setCursor(this.navPaths[Math.max(0, Math.min(oldPosition, items.length - 1))] ?? "");
+		}
+		// Reconcile by path. Preserve the actual focused element and previous fill width.
+		let sibling = this.listEl.firstElementChild;
+		for (const item of items) {
+			const path = "file" in item ? item.file.path : item.key;
+			const node = this.nodes.get(path) ?? this.createNode(path, "key" in item);
+			if ("file" in item) this.paintNote(node, item);
+			else this.paintGroup(node, item);
+			if (node.el !== sibling && (sibling || node.el.nextElementSibling)) {
+				// Atomic moves preserve focus and active CSS transitions in newer webviews.
+				const list: HTMLElement & { moveBefore?: (node: Element, before: Element | null) => void } = this.listEl;
+				if (list.moveBefore) list.moveBefore(node.el, sibling);
+				else list.insertBefore(node.el, sibling);
+			}
+			sibling = node.el.nextElementSibling;
+		}
+		this.repaint = false;
+		this.milestones.clear();
+		if (active && !this.listEl.contains(this.listEl.doc.activeElement)) {
+			(this.nodes.get(this.cursor)?.el ?? this.contentEl.querySelector<HTMLElement>(".ofp-search"))?.focus({ preventScroll: true });
+		}
+		this.preview.refresh();
 	}
 
-	private renderGroup(key: string, rows: Row[]) {
-		const collapsed = this.collapsedGroups.has(key);
-		const header = this.listEl.createDiv({ cls: "ofp-group-header" });
-		header.toggleClass("is-collapsed", collapsed);
-		if (key !== "/") this.setSelectionAttributes(header, key);
-
-		const chevron = header.createSpan({ cls: "ofp-group-chevron" });
-		setIcon(chevron, "chevron-down");
-		header.createSpan({ text: key === "/" ? "Vault root" : key });
-
-		const avg = Math.round(
-			(rows.reduce((a, r) => a + Math.min(1, r.ratio), 0) / rows.length) * 100
-		);
-		header.createSpan({ cls: "ofp-group-meta", text: `${rows.length} · ${avg}%` });
-
-		const body = this.listEl.createDiv({ cls: "ofp-group-body" });
-		if (collapsed) body.hide();
-		for (const row of rows) this.renderRow(body, row, false);
-
-		header.onclick = (event) => {
-			if (key !== "/" && (event.shiftKey || event.ctrlKey || event.metaKey)) {
-				this.handleSelectionClick(key, event);
-				return;
-			}
-			if (this.collapsedGroups.has(key)) this.collapsedGroups.delete(key);
-			else this.collapsedGroups.add(key);
-			this.renderList();
-		};
-		if (key !== "/") {
-			header.addEventListener("contextmenu", (event) => {
-				const folder = this.plugin.app.vault.getAbstractFileByPath(key);
-				if (!(folder instanceof TFolder)) return;
-				event.preventDefault();
-				event.stopPropagation();
-				this.selection.selectForContextMenu(key);
-				this.updateSelectionStyles();
-				this.showFileMenu(folder, event);
-			});
-		}
-	}
-
-	private renderRow(container: HTMLElement, row: Row, showPath: boolean) {
-		const pct =
-			row.manualPercent !== undefined
-				? formatManualPercent(row.manualPercent)
-				: String(Math.round(row.ratio * 100));
-		const rowEl = container.createDiv({ cls: "ofp-row" });
-		this.setSelectionAttributes(rowEl, row.file.path);
-		rowEl.setAttr(
-			"aria-label",
-			row.manualPercent !== undefined
-				? `${pct}% manual · ${row.count.toLocaleString()} / ${row.target.toLocaleString()} characters`
-				: `${row.count.toLocaleString()} / ${row.target.toLocaleString()} characters`
-		);
-		rowEl.setAttr("data-tooltip-position", "top");
-
-		const top = rowEl.createDiv({ cls: "ofp-row-top" });
-		top.createSpan({ cls: "ofp-row-name", text: row.file.basename });
-		top.createSpan({ cls: "ofp-row-pct", text: `${pct}%${row.manualPercent !== undefined ? " · manual" : ""}` });
-		const menuButton = top.createEl("button", {
-			cls: "clickable-icon ofp-row-menu",
-			attr: { "aria-label": `More options for ${row.file.basename}` },
-		});
-		setIcon(menuButton, "more-horizontal");
-		menuButton.addEventListener("click", (event) => {
-			event.preventDefault();
-			event.stopPropagation();
-			this.selection.selectForContextMenu(row.file.path);
-			this.updateSelectionStyles();
-			const rect = menuButton.getBoundingClientRect();
-			this.showFileMenuAt(row.file, rect.right, rect.bottom, menuButton.doc);
-		});
-
-		if (showPath) {
-			const dir = parentPath(row.file.path);
-			if (dir) rowEl.createDiv({ cls: "ofp-row-path", text: dir });
-		}
-
-		const colors = resolveColors(this.plugin.paletteFor(row.file.path), isDarkTheme(rowEl.doc));
-		const track = rowEl.createDiv({ cls: "ofp-row-track" });
-		if (colors.track.trim()) track.style.backgroundColor = colors.track;
-		const fill = track.createDiv({ cls: "ofp-row-fill" });
-		let widthPct = Math.min(1, row.ratio) * 100;
-		if (row.ratio > 0 && widthPct < 2) widthPct = 2;
-		fill.style.width = `${widthPct.toFixed(1)}%`;
-		fill.style.backgroundColor = paletteColor(
-			colors,
-			row.ratio,
-			this.plugin.settings.highlightOverflow
-		);
-
-		rowEl.addEventListener("click", (evt) => {
-			if (evt.shiftKey || evt.ctrlKey || evt.metaKey) {
-				this.handleSelectionClick(row.file.path, evt);
-				return;
-			}
-			this.selection.replace(row.file.path);
-			this.updateSelectionStyles();
-			void this.plugin.app.workspace.getLeaf(Keymap.isModEvent(evt)).openFile(row.file);
-		});
-		rowEl.addEventListener("contextmenu", (event) => {
-			event.preventDefault();
-			event.stopPropagation();
-			this.selection.selectForContextMenu(row.file.path);
-			this.updateSelectionStyles();
-			this.showFileMenu(row.file, event);
-		});
-	}
-
-	private handleSelectionClick(path: string, event: MouseEvent) {
-		if (event.shiftKey) this.selection.selectRange(path, this.visiblePaths);
-		else this.selection.toggle(path);
-		this.updateSelectionStyles();
-	}
-
-	private setSelectionAttributes(el: HTMLElement, path: string) {
+	private createNode(path: string, group: boolean): RowNode {
+		const el = this.listEl.createDiv();
+		el.addClass(group ? "ofp-group-header" : "ofp-row");
+		el.setAttr("role", "treeitem");
 		el.dataset.ofpPath = path;
-		el.setAttr("role", "option");
-		const selected = this.selection.has(path);
-		el.toggleClass("is-selected", selected);
-		el.setAttr("aria-selected", selected ? "true" : "false");
+		el.tabIndex = this.cursor === path ? 0 : -1;
+		el.setAttr("aria-selected", String(this.selection.has(path)));
+		el.toggleClass("is-selected", this.selection.has(path));
+		const top = el.createDiv({ cls: "ofp-row-top" });
+		if (group) setIcon(top.createSpan({ cls: "ofp-group-chevron" }), "chevron-down");
+		top.createSpan({ cls: "ofp-row-name" });
+		top.createSpan({ cls: "ofp-row-pct" });
+		if (path !== "/") {
+			const menu = top.createEl("button", { cls: "clickable-icon ofp-row-menu", attr: {
+				"aria-label": "More options for " + path.split("/").pop(), tabindex: "-1",
+			} });
+			setIcon(menu, "more-horizontal");
+		}
+		if (!group) {
+			el.createDiv({ cls: "ofp-row-reason" });
+			el.createDiv({ cls: "ofp-row-path" });
+		}
+		const track = el.createDiv({ cls: "ofp-row-track", attr: { "aria-hidden": "true" } });
+		const node = { el, track };
+		this.nodes.set(path, node);
+		return node;
+	}
+
+	private paintGroup(node: RowNode, { key, summary }: Group) {
+		const { el, track } = node;
+		node.summary = summary;
+		const collapsed = this.collapsedGroups.has(key);
+		el.toggleClass("is-collapsed", collapsed);
+		el.setAttr("aria-expanded", String(!collapsed));
+		el.setAttr("aria-level", "1");
+		const name = key === "/" ? "Vault root" : key;
+		const info = summary.details();
+		el.querySelector(".ofp-row-name")!.setText(name);
+		el.querySelector(".ofp-row-pct")!.setText(summary.size + " · " + summary.label());
+		el.setAttr("aria-description", info.reason);
+		setDetails(el, info);
+		paintBar(track, summary, this.plugin.paletteForFolder(key), this.plugin.settings);
+	}
+
+	private paintNote(node: RowNode, { file, progress }: Row) {
+		const grouped = this.plugin.settings.viewGroupByFolder;
+		if (!this.repaint && node.progress === progress && node.grouped === grouped) return;
+		const { el, track } = node;
+		const info = details(progress);
+		el.setAttr("aria-level", grouped ? "2" : "1");
+		el.setAttr("aria-description", info.title + " · " + info.source);
+		setDetails(el, info);
+		el.querySelector(".ofp-row-name")!.setText(file.basename);
+		el.querySelector(".ofp-row-pct")!.setText(percentLabel(progress));
+		el.querySelector(".ofp-row-reason")!.setText(info.reason);
+		el.querySelector(".ofp-row-path")!.setText(grouped ? "" : parentPath(file.path));
+		paintBar(track, progress, this.plugin.paletteFor(file.path), this.plugin.settings, this.milestones.get(file.path));
+		node.progress = progress;
+		node.grouped = grouped;
+	}
+
+	private eventPath(event: Event) {
+		return (event.target as Element | null)?.closest<HTMLElement>("[data-ofp-path]")?.dataset.ofpPath;
+	}
+
+	private setCursor(path: string, focus = false) {
+		const old = this.nodes.get(this.cursor);
+		if (old && this.cursor !== path) old.el.tabIndex = -1;
+		this.cursor = path;
+		const row = this.nodes.get(path)?.el;
+		if (row) {
+			row.tabIndex = 0;
+			if (focus) {
+				row.focus({ preventScroll: true });
+				row.scrollIntoView({ block: "nearest" });
+			}
+		}
+	}
+
+	private toggleGroup(key: string) {
+		if (this.collapsedGroups.has(key)) this.collapsedGroups.delete(key);
+		else this.collapsedGroups.add(key);
+		this.renderList();
+	}
+
+	private activate(path: string, newTab = false) {
+		const file = this.plugin.app.vault.getAbstractFileByPath(path);
+		if (file instanceof TFile) {
+			this.selection.replace(path);
+			this.updateSelectionStyles();
+			void this.plugin.app.workspace.getLeaf(newTab ? "tab" : false).openFile(file);
+		} else this.toggleGroup(path);
+	}
+
+	private onClick(event: MouseEvent) {
+		const path = this.eventPath(event);
+		if (!path) return;
+		this.setCursor(path);
+		const target = event.target as Element;
+		if (target.closest(".ofp-row-menu")) {
+			this.onMenu(event);
+		} else if (path !== "/" && (event.shiftKey || event.ctrlKey || event.metaKey)) {
+			if (event.shiftKey) this.selection.selectRange(path, this.visiblePaths);
+			else this.selection.toggle(path);
+			this.updateSelectionStyles();
+		} else if (target.closest(".ofp-row-pct")) {
+			this.preview.hide();
+			const row = this.nodes.get(path);
+			if (row) new DetailModal(this.plugin, path, row.summary).open();
+		} else this.activate(path);
+	}
+
+	private onMenu(event: MouseEvent | KeyboardEvent) {
+		const path = this.eventPath(event);
+		if (!path || path === "/") return;
+		const file = this.plugin.app.vault.getAbstractFileByPath(path);
+		if (!(file instanceof TFile || file instanceof TFolder)) return;
+		event.preventDefault();
+		event.stopPropagation();
+		this.preview.hide();
+		this.selection.selectForContextMenu(path);
+		this.updateSelectionStyles();
+		if ("clientX" in event && event.type === "contextmenu" && event.clientX) {
+			this.showFileMenu(file, event);
+		} else {
+			const row = this.nodes.get(path)!.el;
+			const rect = row.getBoundingClientRect();
+			this.showFileMenuAt(file, rect.right - 12, rect.bottom, row.doc);
+		}
+	}
+
+	private onKey(event: KeyboardEvent) {
+		const path = this.eventPath(event);
+		if (!path || event.altKey) return;
+		const index = this.navPaths.indexOf(path);
+		const group = this.nodes.get(path)?.el.hasClass("ofp-group-header");
+		let next = index;
+		switch (event.key) {
+			case "ArrowDown": next++; break;
+			case "ArrowUp": next--; break;
+			case "Home": next = 0; break;
+			case "End": next = this.navPaths.length - 1; break;
+			case "ArrowRight":
+				if (group && this.collapsedGroups.has(path)) this.toggleGroup(path);
+				else if (group) next++;
+				break;
+			case "ArrowLeft":
+				if (group && !this.collapsedGroups.has(path)) this.toggleGroup(path);
+				else if (!group && this.plugin.settings.viewGroupByFolder) {
+					next = this.navPaths.indexOf(parentPath(path) || "/");
+				}
+				break;
+			case "Enter": this.activate(path, event.ctrlKey || event.metaKey); break;
+			case " ":
+				if (path !== "/") {
+					this.selection.toggle(path);
+					this.updateSelectionStyles();
+				}
+				break;
+			case "i":
+				if (event.ctrlKey || event.metaKey) return;
+				this.preview.hide();
+				new DetailModal(this.plugin, path, this.nodes.get(path)?.summary).open();
+				break;
+			case "F10":
+				if (!event.shiftKey) return;
+				this.onMenu(event);
+				break;
+			case "ContextMenu": this.onMenu(event); break;
+			default: return;
+		}
+		event.preventDefault();
+		event.stopPropagation();
+		const dest = this.navPaths[next];
+		if (dest && dest !== path) {
+			if (event.shiftKey && dest !== "/") {
+				if (!this.selection.values().length && path !== "/") this.selection.replace(path);
+				this.selection.selectRange(dest, this.visiblePaths);
+				this.updateSelectionStyles();
+			}
+			this.setCursor(dest, true);
+		}
 	}
 
 	private updateSelectionStyles() {
-		for (const el of Array.from(this.listEl.querySelectorAll<HTMLElement>("[data-ofp-path]"))) {
-			const selected = this.selection.has(el.dataset.ofpPath ?? "");
-			el.toggleClass("is-selected", selected);
-			el.setAttr("aria-selected", selected ? "true" : "false");
+		for (const [path, node] of this.nodes) {
+			const selected = this.selection.has(path);
+			node.el.toggleClass("is-selected", selected);
+			node.el.setAttr("aria-selected", String(selected));
 		}
 	}
 
@@ -465,7 +597,7 @@ export class ProgressView extends ItemView {
 				item
 					.setTitle("Open")
 					.setIcon("file")
-					.onClick(() => void this.leaf.openFile(file))
+					.onClick(() => void this.plugin.app.workspace.getLeaf(false).openFile(file))
 			);
 			menu.addItem((item) =>
 				item
@@ -487,7 +619,7 @@ export class ProgressView extends ItemView {
 		this.createFileMenu(this.selectedFiles(file)).showAtMouseEvent(event);
 	}
 
-	private showFileMenuAt(file: TFile, x: number, y: number, doc: Document) {
+	private showFileMenuAt(file: TFile | TFolder, x: number, y: number, doc: Document) {
 		this.createFileMenu(this.selectedFiles(file)).showAtPosition({ x, y }, doc);
 	}
 }

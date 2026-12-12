@@ -14,6 +14,8 @@ const selection: ProgressSelectionItem[] = [
 
 const patch: BulkProgressPatch = {
 	scope: "unchanged",
+	preset: { mode: "unchanged" },
+	sections: { mode: "unchanged" },
 	manual: { mode: "set", value: 42.5 },
 	target: { mode: "set", value: 8_000 },
 	palette: { mode: "set", value: "Ocean" },
@@ -151,6 +153,8 @@ describe("progressMenuActions", () => {
 
 const UNCHANGED: BulkProgressPatch = {
 	scope: "unchanged",
+	preset: { mode: "unchanged" },
+	sections: { mode: "unchanged" },
 	manual: { mode: "unchanged" },
 	target: { mode: "unchanged" },
 	palette: { mode: "unchanged" },

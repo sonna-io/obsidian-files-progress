@@ -4,9 +4,11 @@ See the state of your notes without opening them.
 
 Files Progress adds a slim, color-coded progress bar below each Markdown note in Obsidian's File Explorer. It also provides a dedicated sidebar for reviewing progress across your vault.
 
-It works automatically from note length. You are free to set an exact percentage whenever length is not a meaningful measure.
+It starts with character counts. Give a folder a word goal, a character budget, a task checklist, or a list of required sections. You can always override the result with an exact percentage.
 
-**Quick links:** [Install](#installation) · [Get started](#getting-started) · [Set manual progress](#set-progress-manually-without-editing-code) · [Troubleshoot](#troubleshooting)
+**Upgrading from 1.5:** Existing targets remain character counts by default. A nonempty list of included folders migrates to **Only included items**. Existing palette names remain valid. Automatic tracking does not add properties to your notes. A manual value of 0, previously ignored, now means *not started*.
+
+**Quick links:** [Install](#installation) · [Get started](#getting-started) · [Presets](#choose-a-preset) · [Next notes](#next-notes) · [Set manual progress](#set-progress-manually-without-editing-code) · [Troubleshoot](#troubleshooting)
 
 ## Why use Files Progress?
 
@@ -73,27 +75,60 @@ Select the gauge icon in Obsidian's ribbon to open the **Files Progress** sideba
 
 You do not need to add Properties to every note. Automatic character-based progress works immediately.
 
+## Choose a preset
+
+Right-click a folder → **Progress settings…** → **Progress preset**. If desired, set **Length target** or **Required sections** in the same dialog, then choose **Apply**. If the folder isn't tracked yet, choose **Show** under **Progress visibility**. These changes don't rewrite notes in that folder.
+
+| Preset | Property value | Meaning |
+| --- | --- | --- |
+| Character goal | `characters` | Character count divided by your minimum target (default 3,600). |
+| Draft goal | `draft` | Words toward a minimum (default 750). A word goal is met at 100%, not when the draft has been edited or approved. |
+| Length budget | `budget` | Characters used out of a maximum. Exactly 100% is within budget. Overruns have a hatched end cap and a count to cut. |
+| Checklist | `checklist` | Completed Markdown task items divided by all task items. `[x]` and `[X]` count as done. Other single-character statuses count toward the total but not as done. No tasks is distinct from 0%. |
+| Note readiness | `readiness` | The fraction of required headings with body text. The defaults are *Claim, Evidence, Source*. This checks structure, not accuracy. |
+
+For example, use a 1,200-word **Draft goal** on Chapters, a 160-character **Length budget** on Descriptions, and **Checklist** on Releases. Give a single note a different preset with `progress-mode: readiness`. A note preset overrides the nearest folder preset, then the default. A manual percentage overrides every preset, even a budget.
+
+**What counts:** Character counts preserve the original JavaScript string length, including spaces and line breaks. Drafts count word-like segments using the device's word segmenter when available, with a Unicode fallback; ordinary Markdown link destinations and aliased wiki-link targets are skipped. Excluding frontmatter, comments (`%% … %%` or `<!-- … -->`), and fenced code is optional for length measures. Checklists and readiness always exclude these blocks. Readiness matches Markdown `#` through `######` headings and single-line headings underlined with `===` or `---`, without regard to case. Text in a nested subsection also fills its parent; headings alone don't count. Enter required heading names without the `#`, separated by commas.
+
+## Next notes
+
+Open the gauge sidebar or run **Files Progress: Open next notes** to start with **Closest to goal**. The filters work together with the existing path search:
+
+- **Closest to goal** lists unfinished goals in descending percentage order, including manual progress. Budgets and taskless notes are not goals.
+- **Over budget** shows only automatic length budgets that exceed the limit, with the number of characters to cut.
+- **Missing a requirement** shows missing or empty sections and checklists with tasks left. An empty checklist has no known requirements.
+- **All** restores the normal sort and includes notes without tasks. Selecting the active filter again also clears it.
+
+Each result includes a reason. Hover a row or focus it with the keyboard to see its count and where the rule came from. In the sidebar tap the percentage, or press **I**, for details. In the file explorer, use the **Progress details** context action, including on touch devices.
+
+Folder bars briefly expand into a distribution when inspected. The explorer includes tracked descendants. Sidebar groups reflect visible search results in each immediate folder. Automatic budgets and lists without tasks do not inflate a goal average. With budgets but no goals, the bar shows mean usage instead. Each contribution is capped at 100%; the breakdown still identifies overruns.
+
+Newly reaching a goal or exceeding a budget while editing briefly marks the endpoint. Changing an existing manual value animates from the old width. Turn off **Animate progress** to remove motion; the system reduced-motion setting takes priority. Turn off **Reveal details** to disable automatic cards without losing the context action.
+
 ## Understanding the progress bar
 
 The filled width represents the note's current progress. The default palette moves from red through yellow to green as the note approaches its target.
 
-A note can exceed 100%. When overflow highlighting is enabled, notes beyond their target use the palette's overflow color.
+A length measure can exceed 100%. When overflow highlighting is enabled, notes beyond their target use the palette's overflow color. Only a length budget treats overflow as something to cut.
 
 The smallest non-zero values remain visible as a thin sliver, so recently started notes do not look empty.
 
 Characters include letters, spaces, punctuation, and line breaks. Bars refresh as notes change and follow file creation, deletion, and renaming.
 
-### How automatic progress is calculated
+### How length progress is calculated
 
 ```text
-progress = note character count ÷ effective target
+progress = character or word count ÷ effective target in that unit
 ```
 
 The effective target comes from the first available source:
 
 1. The note's `progress-target` Property.
-2. The nearest folder target override.
-3. The global target in plugin settings.
+2. The nearest folder target in the matching unit. A character target from a parent folder is not inherited by a word-count draft.
+3. The global target for that unit.
+
+A length target on the same note or folder as a preset uses that preset's unit. If you change an existing folder from characters to words, review its numeric target. Checklist and readiness presets derive their totals automatically.
 
 Enable **Exclude frontmatter** if Obsidian Properties should not count toward the note's character total.
 
@@ -116,13 +151,15 @@ Folder actions create folder rules. They do not add or remove Properties from ev
 
 ### Files Progress sidebar
 
-The sidebar lists every included note with its percentage, character count, target, and optional folder path.
+The sidebar shows the current measure, a reason, and optionally the folder path for every tracked note.
 
 You can sort by completion, name, folder path, character count, or modification time. Grouping by folder adds collapsible headers and folder averages.
 
 Select a note to open it. On desktop, use Ctrl/Cmd-click to toggle items and Shift-click to select a range. Right-click any selected row to apply an action to the complete selection.
 
 Folder headers can also be selected and configured when **Group by folder** is enabled.
+
+**Keyboard:** Tab into the list. Up/Down move focus, Home/End jump, Right expands a folder or moves to its first note, and Left collapses it or returns to its header. Enter opens a note (Ctrl/Cmd+Enter for a new tab) or toggles a group. Space toggles selection; Shift+Up/Down extends it. Shift+F10 opens the context menu, I shows details, and Escape dismisses a preview.
 
 ### Filter a large vault
 
@@ -146,7 +183,7 @@ Use manual progress when a note's completion is based on research, review, appro
 
 1. Right-click the note.
 2. Select **Set manual progress…**.
-3. Enter a number from 1 through 100.
+3. Enter a number from 0 through 100.
 4. Select **Apply**.
 
 Decimals are supported, such as `42.5`.
@@ -160,7 +197,7 @@ You can make the same change in the note's Properties area:
 1. Open the note.
 2. Select **Add property** at the top of the note.
 3. Name the Property `progress-percent`.
-4. Enter a number from 1 through 100.
+4. Enter a number from 0 through 100.
 
 For example, `progress-percent: 50` displays the note at exactly 50%, even if its folder has a different target.
 
@@ -184,7 +221,7 @@ progress-percent: "50.0"
 ---
 ```
 
-Valid numeric or quoted values from 1 through 100 are accepted. Invalid values are ignored, and the plugin safely returns to automatic calculation.
+Valid numeric or quoted values from 0 through 100 are accepted. Invalid values are ignored, and the plugin safely returns to automatic calculation.
 
 ## Choose which notes show progress
 
@@ -192,8 +229,9 @@ Every Markdown note is included by default. Use context-menu actions or the **Sc
 
 - Included files are always shown unless the same file is explicitly excluded.
 - Excluded files are always hidden and have the strongest priority.
-- Included folders can limit progress to selected areas of the vault.
-- Excluded folders hide their contents unless a file-level or Property override includes a note.
+- **Default visibility** chooses the baseline: **Whole vault** or **Only included items**. Showing or hiding a folder never changes this baseline.
+- The nearest explicit folder wins, so a shown child can override a hidden parent. A tie at the same path favors hiding.
+- File overrides take priority over the note's scope Property, which takes priority over folder rules.
 
 The optional `progress` Property controls one note directly:
 
@@ -209,7 +247,7 @@ Manual progress does not change visibility. A hidden note remains hidden until i
 
 ## Folder targets and palettes
 
-Folders can inherit a shared target and palette without modifying their notes.
+Folders can inherit a preset, length target, required sections, and palette without modifying their notes.
 
 Right-click a folder and choose **Progress settings…**, or add a folder override under plugin settings. The rule applies to notes in that folder and its subfolders.
 
@@ -229,7 +267,7 @@ Create or edit palettes under **Settings → Files Progress → Palettes**. Each
 
 Palettes can include a separate dark-mode version. When it is omitted, the light palette is reused. The plugin follows Obsidian's current light, dark, or system-adaptive appearance.
 
-Assign palettes globally, by folder, or to individual notes. Use the `progress-palette` Property for direct note control.
+Assign palettes globally, by folder, or to individual notes. Use the `progress-palette` Property for direct note control. Names, former names and stable IDs are supported. Palette renames don't require rewriting notes. Names already used as aliases cannot be assigned to a different palette.
 
 ## Settings reference
 
@@ -237,7 +275,12 @@ Assign palettes globally, by folder, or to individual notes. Use the `progress-p
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Target character count | 3,600 | Defines 100% for automatic progress |
+| Default preset | Character goal | Sets the measure when a note or folder has no override |
+| Character target | 3,600 | Character goal or budget |
+| Word target | 750 | Draft goal |
+| Required sections | Claim, Evidence, Source | Headings for note readiness |
+| Exclude comments / fenced code | Off | Independent exclusions for length measures |
+| Reveal details / Animate progress | On | Automatic inspection cards and transitions |
 | Exclude frontmatter | Off | Ignores the Properties block when counting |
 | Bar thickness | 2 px | Sets the bar height from 1–4 px |
 | Highlight overflowing notes | On | Uses the overflow color above 100% |
@@ -249,11 +292,12 @@ Assign palettes globally, by folder, or to individual notes. Use the `progress-p
 
 | Setting | What it does |
 | --- | --- |
-| Included folders | Limits or restores progress for folder trees |
+| Default visibility | Whole vault or only explicitly included items |
+| Included folders | Shows progress for folder trees |
 | Excluded folders | Hides progress for folder trees |
 | Included files | Forces progress on for individual notes |
 | Excluded files | Forces progress off for individual notes |
-| Folder overrides | Assigns folder targets and palettes |
+| Folder overrides | Sets the preset, length target, palette, and readiness headings |
 
 ### Frontmatter Properties
 
@@ -262,8 +306,9 @@ Assign palettes globally, by folder, or to individual notes. Use the `progress-p
 | Setting | Default Property | Purpose |
 | --- | --- | --- |
 | Scope property | `progress` | Includes or excludes one note |
-| Manual progress property | `progress-percent` | Sets completion from 1–100 |
-| Target property | `progress-target` | Sets the note's character target |
+| Preset property | `progress-mode` | Sets the note's automatic measure |
+| Manual progress property | `progress-percent` | Sets completion from 0–100 |
+| Target property | `progress-target` | Sets the note's length target |
 | Palette property | `progress-palette` | Selects a palette by name |
 
 Leave a Property-name setting empty to disable that type of note-level override.
@@ -274,6 +319,7 @@ Open Obsidian's Command palette to use:
 
 - **Files Progress: Recalculate all progress bars**
 - **Files Progress: Open progress view**
+- **Files Progress: Open next notes**
 - **Files Progress: Toggle progress bar for active note**
 
 The recalculate command is useful after changing many notes outside Obsidian or when a displayed count appears stale.
@@ -291,7 +337,7 @@ If the problem continues, confirm that the installed plugin reports version 1.5.
 Check the following:
 
 1. The Property name matches **Manual progress property** in plugin settings.
-2. The value is a number from 1 through 100.
+2. The value is a number from 0 through 100.
 3. The note is not hidden by file or folder scope.
 4. Files Progress has been reloaded after an update.
 
@@ -318,11 +364,11 @@ Use the exact repository name `sonna-io/obsidian-files-progress`. Remove any fai
 
 Files Progress works locally inside your vault.
 
-- It reads Markdown text only to calculate character counts.
+- It reads tracked Markdown text to calculate the selected measure. Text isn't persisted by Files Progress.
 - It does not read the contents of non-Markdown files.
 - It does not send vault data over the network.
 - It includes no telemetry, advertising, or account requirement.
-- It uses Obsidian's cached reads and batches visual updates.
+- It uses bounded cached reads for scans, recalculates a changed note and its ancestors from the update event, and reuses visible sidebar rows. Collapsed groups don't build hidden note rows.
 
 Automatic progress is read-only. Notes are changed only when you explicitly apply a note-level setting that writes or clears one of the configured Properties.
 
@@ -353,8 +399,7 @@ npm run build  # type-check and production bundle
 npm run check  # lint, automated tests, type-check, and build
 ```
 
-
-The script copies only `main.js`, `manifest.json`, and `styles.css`, then verifies their SHA-256 hashes. Reload Obsidian or disable and re-enable Files Progress afterward.
+The local test-vault sync script copies only `main.js`, `manifest.json`, and `styles.css`, then verifies their SHA-256 hashes. Reload Obsidian or disable and re-enable Files Progress afterward.
 
 ### Release
 

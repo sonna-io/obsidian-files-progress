@@ -12,13 +12,43 @@ export interface PaletteColors {
 }
 
 export interface Palette {
+	/** Immutable reference. A migrated palette keeps its original name as its ID. */
+	id: string;
+	aliases: string[];
 	name: string;
 	light: PaletteColors;
 	/** Optional dark-theme variant; falls back to `light` when absent. */
 	dark?: PaletteColors;
 }
 
+export const MODE_LABELS = {
+	characters: "Character goal",
+	draft: "Draft goal (words)",
+	budget: "Length budget (characters)",
+	checklist: "Checklist",
+	readiness: "Note readiness",
+} as const;
+export type ProgressMode = keyof typeof MODE_LABELS;
+
+export function parseMode(value: unknown): ProgressMode | undefined {
+	if (typeof value !== "string") return undefined;
+	const key = value.trim().toLowerCase();
+	return Object.prototype.hasOwnProperty.call(MODE_LABELS, key) ? key as ProgressMode : undefined;
+}
+
+export function sectionList(values: string[]): string[] {
+	const seen = new Set<string>();
+	return values.map((s) => s.trim()).filter((s) => {
+		const key = s.normalize().toLowerCase();
+		if (!key || seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
+}
+
 export interface FolderRule {
+	mode?: ProgressMode;
+	sections?: string[];
 	path: string;
 	target?: number;
 	palette?: string;
@@ -33,6 +63,15 @@ export type ViewSort =
 	| "mtime-desc";
 
 export interface FilesProgressSettings {
+	mode: ProgressMode;
+	modeProperty: string;
+	targetWords: number;
+	sections: string[];
+	scopeBase: "all" | "selected";
+	excludeComments: boolean;
+	excludeCode: boolean;
+	showDetails: boolean;
+	animations: boolean;
 	targetChars: number;
 	excludeFrontmatter: boolean;
 	barThickness: number;
@@ -57,20 +96,35 @@ export interface FilesProgressSettings {
 export const BUILT_IN_PALETTES: Palette[] = [
 	// "Default" matches the pre-1.2 hsl(0→120, 70%, 45%) gradient.
 	{
+		id: "Default",
+		aliases: [],
 		name: "Default",
 		light: { start: "#c32222", mid: "#c3c322", end: "#22c322", overflow: "#a882ff", track: "" },
 	},
 	{
+		id: "Ocean",
+		aliases: [],
 		name: "Ocean",
 		light: { start: "#74c0fc", mid: "#339af0", end: "#1864ab", overflow: "#e64980", track: "" },
 	},
 	{
+		id: "Violet",
+		aliases: [],
 		name: "Violet",
 		light: { start: "#d0bfff", mid: "#845ef7", end: "#5f3dc4", overflow: "#e8590c", track: "" },
 	},
 ];
 
 export const DEFAULT_SETTINGS: FilesProgressSettings = {
+	mode: "characters",
+	modeProperty: "progress-mode",
+	targetWords: 750,
+	sections: ["Claim", "Evidence", "Source"],
+	scopeBase: "all",
+	excludeComments: false,
+	excludeCode: false,
+	showDetails: true,
+	animations: true,
 	targetChars: 3600,
 	excludeFrontmatter: false,
 	barThickness: 2,
@@ -149,7 +203,7 @@ export function parseManualProgress(value: unknown): number | undefined {
 			: typeof value === "string" && value.trim() !== ""
 			? Number(value)
 			: Number.NaN;
-	return Number.isFinite(parsed) && parsed >= 1 && parsed <= 100 ? parsed : undefined;
+	return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100 ? parsed : undefined;
 }
 
 /** Resolve manual progress first, then fall back to the established character ratio. */
@@ -201,6 +255,8 @@ function stringArray(value: unknown): string[] {
 
 function clonePalette(palette: Palette): Palette {
 	return {
+		id: palette.id,
+		aliases: [...palette.aliases],
 		name: palette.name,
 		light: { ...palette.light },
 		dark: palette.dark ? { ...palette.dark } : undefined,
@@ -232,7 +288,9 @@ function normalizePalette(value: unknown): Palette | undefined {
 	const light = normalizeColors(isRecord(value.light) ? value.light : value);
 	if (!light) return undefined;
 	const dark = value.dark === undefined ? undefined : normalizeColors(value.dark);
-	return { name, light, dark };
+	const id = stringValue(value.id, "").trim() || name;
+	const aliases = stringArray(value.aliases).map((a) => a.trim()).filter(Boolean);
+	return { id, aliases, name, light, dark };
 }
 
 function normalizeFolderRules(data: Record<string, unknown>): FolderRule[] {
@@ -245,6 +303,10 @@ function normalizeFolderRules(data: Record<string, unknown>): FolderRule[] {
 	for (const value of source) {
 		if (!isRecord(value) || typeof value.path !== "string") continue;
 		const rule: FolderRule = { path: value.path };
+		const mode = parseMode(value.mode);
+		if (mode) rule.mode = mode;
+		const sections = sectionList(stringArray(value.sections));
+		if (sections.length) rule.sections = sections;
 		const target = positiveInteger(value.target);
 		if (target !== undefined) rule.target = target;
 		if (typeof value.palette === "string" && value.palette.trim()) {
@@ -268,6 +330,26 @@ function isViewSort(value: unknown): value is ViewSort {
 	return typeof value === "string" && VIEW_SORTS.some((sort) => sort === value);
 }
 
+export function findPalette(palettes: Palette[], value: unknown): Palette | undefined {
+	if (typeof value !== "string" || !value.trim()) return undefined;
+	const key = value.trim().toLowerCase();
+	return palettes.find((p) => p.id.toLowerCase() === key)
+		?? palettes.find((p) => p.name.toLowerCase() === key)
+		?? palettes.find((p) => p.aliases.some((a) => a.toLowerCase() === key));
+}
+
+/** Commit on change, not each keystroke: unfinished edits must never become aliases. */
+export function renamePalette(palettes: Palette[], palette: Palette, name: string): boolean {
+	const next = name.trim();
+	const owner = findPalette(palettes, next);
+	if (!next || (owner && owner !== palette)) return false;
+	if (![palette.id, next, ...palette.aliases].some((a) => a.toLowerCase() === palette.name.toLowerCase())) {
+		palette.aliases.push(palette.name);
+	}
+	palette.name = next;
+	return true;
+}
+
 /** Validate and migrate persisted plugin data at its storage boundary. */
 export function normalizeSettings(value: unknown): FilesProgressSettings {
 	const data = isRecord(value) ? value : {};
@@ -278,14 +360,29 @@ export function normalizeSettings(value: unknown): FilesProgressSettings {
 		palettes.length > 0 ? palettes : BUILT_IN_PALETTES
 	).map(clonePalette);
 	const requestedDefault = stringValue(data.defaultPalette, DEFAULT_SETTINGS.defaultPalette);
-	const defaultPalette = normalizedPalettes.some((palette) => palette.name === requestedDefault)
-		? requestedDefault
-		: normalizedPalettes[0].name;
+	const defaultPalette = (findPalette(normalizedPalettes, requestedDefault) ?? normalizedPalettes[0]).id;
+	const rules = normalizeFolderRules(data);
+	for (const rule of rules) {
+		if (rule.palette) rule.palette = findPalette(normalizedPalettes, rule.palette)?.id ?? rule.palette;
+	}
+	const sections = sectionList(stringArray(data.sections));
+	const includedFolders = stringArray(data.includedFolders);
+	const scopeBase = data.scopeBase === "all" || data.scopeBase === "selected"
+		? data.scopeBase : includedFolders.some((path) => path.trim()) ? "selected" : "all";
 	const targetChars = positiveInteger(data.targetChars) ?? DEFAULT_SETTINGS.targetChars;
 	const thickness = positiveInteger(data.barThickness);
 	const viewSort = isViewSort(data.viewSort) ? data.viewSort : DEFAULT_SETTINGS.viewSort;
 
 	return {
+		mode: parseMode(data.mode) ?? DEFAULT_SETTINGS.mode,
+		modeProperty: stringValue(data.modeProperty, DEFAULT_SETTINGS.modeProperty),
+		targetWords: positiveInteger(data.targetWords) ?? DEFAULT_SETTINGS.targetWords,
+		sections: sections.length ? sections : [...DEFAULT_SETTINGS.sections],
+		scopeBase,
+		excludeComments: booleanValue(data.excludeComments, DEFAULT_SETTINGS.excludeComments),
+		excludeCode: booleanValue(data.excludeCode, DEFAULT_SETTINGS.excludeCode),
+		showDetails: booleanValue(data.showDetails, DEFAULT_SETTINGS.showDetails),
+		animations: booleanValue(data.animations, DEFAULT_SETTINGS.animations),
 		targetChars,
 		excludeFrontmatter: booleanValue(data.excludeFrontmatter, DEFAULT_SETTINGS.excludeFrontmatter),
 		barThickness:
@@ -296,11 +393,11 @@ export function normalizeSettings(value: unknown): FilesProgressSettings {
 			data.highlightOverflow,
 			DEFAULT_SETTINGS.highlightOverflow
 		),
-		includedFolders: stringArray(data.includedFolders),
+		includedFolders,
 		excludedFolders: stringArray(data.excludedFolders),
 		includedFiles: stringArray(data.includedFiles),
 		excludedFiles: stringArray(data.excludedFiles),
-		folderRules: normalizeFolderRules(data),
+		folderRules: rules,
 		scopeProperty: stringValue(data.scopeProperty, DEFAULT_SETTINGS.scopeProperty),
 		manualProgressProperty: stringValue(
 			data.manualProgressProperty,

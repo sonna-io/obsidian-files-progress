@@ -1,5 +1,7 @@
-import type { FilesProgressSettings, FolderRule } from "./types";
-import { parseManualProgress } from "./types";
+import type { FilesProgressSettings, FolderRule, ProgressMode } from "./types";
+import { parseManualProgress, parseMode, sectionList } from "./types";
+
+import { folderPath } from "./rules";
 
 export interface ProgressSelectionItem {
 	kind: "file" | "folder";
@@ -13,6 +15,8 @@ export type ValueChange<T> =
 
 export interface BulkProgressPatch {
 	scope: "unchanged" | "show" | "hide" | "clear";
+	preset: ValueChange<ProgressMode>;
+	sections: ValueChange<string[]>;
 	manual: ValueChange<number>;
 	target: ValueChange<number>;
 	palette: ValueChange<string>;
@@ -64,6 +68,8 @@ export function progressMenuActions(
 
 export const UNCHANGED_PATCH: BulkProgressPatch = {
 	scope: "unchanged",
+	preset: { mode: "unchanged" },
+	sections: { mode: "unchanged" },
 	manual: { mode: "unchanged" },
 	target: { mode: "unchanged" },
 	palette: { mode: "unchanged" },
@@ -80,7 +86,7 @@ function normalizedItems(items: ProgressSelectionItem[]): ProgressSelectionItem[
 }
 
 function removePath(paths: string[], path: string): string[] {
-	return paths.filter((candidate) => candidate.trim() !== path);
+	return paths.filter((candidate) => folderPath(candidate) !== path);
 }
 
 function addPath(paths: string[], path: string): string[] {
@@ -108,7 +114,7 @@ function applyScope(
 }
 
 function folderRule(settings: FilesProgressSettings, path: string): FolderRule {
-	let rule = settings.folderRules.find((candidate) => candidate.path.trim() === path);
+	let rule = settings.folderRules.find((candidate) => folderPath(candidate.path) === path);
 	if (!rule) {
 		rule = { path };
 		settings.folderRules.push(rule);
@@ -121,20 +127,25 @@ function applyFolderValues(
 	path: string,
 	patch: BulkProgressPatch
 ): boolean {
-	if (patch.target.mode === "unchanged" && patch.palette.mode === "unchanged") return false;
-	const existing = settings.folderRules.find((candidate) => candidate.path.trim() === path);
+	if (patch.target.mode === "unchanged" && patch.palette.mode === "unchanged" &&
+		patch.preset.mode === "unchanged" && patch.sections.mode === "unchanged") return false;
+	const existing = settings.folderRules.find((candidate) => folderPath(candidate.path) === path);
 	const before = existing ? JSON.stringify(existing) : "";
 	const rule = folderRule(settings, path);
 
+	if (patch.preset.mode === "clear") delete rule.mode;
+	if (patch.preset.mode === "set") rule.mode = patch.preset.value;
+	if (patch.sections.mode === "clear") delete rule.sections;
+	if (patch.sections.mode === "set") rule.sections = sectionList(patch.sections.value);
 	if (patch.target.mode === "clear") delete rule.target;
 	if (patch.target.mode === "set") rule.target = patch.target.value;
 	if (patch.palette.mode === "clear") delete rule.palette;
 	if (patch.palette.mode === "set") rule.palette = patch.palette.value;
 
-	if (rule.target === undefined && !rule.palette) {
+	if (rule.target === undefined && !rule.palette && !rule.mode && !rule.sections) {
 		settings.folderRules = settings.folderRules.filter((candidate) => candidate !== rule);
 	}
-	const after = settings.folderRules.find((candidate) => candidate.path.trim() === path);
+	const after = settings.folderRules.find((candidate) => folderPath(candidate.path) === path);
 	return before !== (after ? JSON.stringify(after) : "");
 }
 
@@ -149,17 +160,23 @@ function setOrDelete(
 }
 
 function validatePatch(patch: BulkProgressPatch) {
+	if (patch.preset.mode === "set" && !parseMode(patch.preset.value)) {
+		throw new Error("Choose a valid progress preset.");
+	}
+	if (patch.sections.mode === "set" && !sectionList(patch.sections.value).length) {
+		throw new Error("Enter at least one required section.");
+	}
 	if (
 		patch.manual.mode === "set" &&
 		parseManualProgress(patch.manual.value) === undefined
 	) {
-		throw new Error("Manual progress must be a number from 1 through 100.");
+		throw new Error("Manual progress must be a number from 0 through 100.");
 	}
 	if (
 		patch.target.mode === "set" &&
 		(!Number.isFinite(patch.target.value) || patch.target.value <= 0)
 	) {
-		throw new Error("Target character count must be a positive number.");
+		throw new Error("Target must be a positive number.");
 	}
 	if (patch.palette.mode === "set" && !patch.palette.value.trim()) {
 		throw new Error("Palette must not be empty.");
@@ -185,6 +202,7 @@ export async function applyBulkProgressPatch(
 	const files = selection.filter((item) => item.kind === "file");
 	const shouldWriteFiles =
 		patch.scope === "clear" ||
+		patch.preset.mode !== "unchanged" ||
 		patch.manual.mode !== "unchanged" ||
 		patch.target.mode !== "unchanged" ||
 		patch.palette.mode !== "unchanged";
@@ -198,6 +216,7 @@ export async function applyBulkProgressPatch(
 						const key = context.settings.scopeProperty.trim();
 						if (key) delete frontmatter[key];
 					}
+					setOrDelete(frontmatter, context.settings.modeProperty.trim(), patch.preset);
 					setOrDelete(
 						frontmatter,
 						context.settings.manualProgressProperty.trim(),

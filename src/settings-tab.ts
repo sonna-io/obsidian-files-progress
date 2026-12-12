@@ -8,7 +8,7 @@ import {
 	TFolder,
 } from "obsidian";
 import type FilesProgressPlugin from "./main";
-import { DEFAULT_SETTINGS } from "./types";
+import { DEFAULT_SETTINGS, MODE_LABELS, findPalette, parseMode, renamePalette, sectionList } from "./types";
 import type { Palette, PaletteColors } from "./types";
 
 interface SettingDefinitionRender {
@@ -111,39 +111,35 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return [
-			this.renderSetting(
-				"Target character count",
-				"A note counts as 100% full at this many characters (unless a folder or frontmatter override applies).",
-				(setting) => {
-					setting.addText((text) =>
-						text
-							.setPlaceholder("3600")
-							.setValue(String(this.plugin.settings.targetChars))
-							.onChange(async (value) => {
-								const parsed = Math.round(Number(value));
-								if (!Number.isFinite(parsed) || parsed <= 0) return;
-								this.plugin.settings.targetChars = parsed;
-								await this.plugin.saveSettings();
-								this.plugin.settingsChanged();
-							})
-					);
-				}
-			),
-			this.renderSetting(
-				"Exclude frontmatter",
-				"Ignore the YAML frontmatter block when counting characters.",
-				(setting) => {
-					setting.addToggle((toggle) =>
-						toggle
-							.setValue(this.plugin.settings.excludeFrontmatter)
-							.onChange(async (value) => {
-								this.plugin.settings.excludeFrontmatter = value;
-								await this.plugin.saveSettings();
-								await this.plugin.scanVault(true);
-							})
-					);
-				}
-			),
+			this.renderSetting("Default preset", "Folder rules and note properties can override this.", (setting) => {
+				setting.addDropdown((dropdown) => {
+					for (const [key, label] of Object.entries(MODE_LABELS)) dropdown.addOption(key, label);
+					dropdown.setValue(this.plugin.settings.mode).onChange(async (value) => {
+						this.plugin.settings.mode = parseMode(value) ?? "characters";
+						await this.plugin.saveSettings();
+						this.plugin.settingsChanged();
+					});
+				});
+			}),
+			this.numberSetting("Character target", "Default character goal or budget limit.", "targetChars"),
+			this.numberSetting("Word target", "Default length for a draft goal.", "targetWords"),
+			this.renderSetting("Required sections", "Readiness checks these comma-separated headings for content.", (setting) => {
+				setting.addText((text) => {
+					text.setValue(this.plugin.settings.sections.join(", "));
+					text.inputEl.onchange = () => {
+						const names = sectionList(text.getValue().split(","));
+						if (names.length) {
+							this.plugin.settings.sections = names;
+							void this.plugin.saveSettings();
+							this.plugin.settingsChanged();
+						} else new Notice("Enter at least one heading.");
+						text.setValue(this.plugin.settings.sections.join(", "));
+					};
+				});
+			}),
+			this.toggle("Exclude frontmatter", "Skip properties when counting characters or words.", "excludeFrontmatter"),
+			this.toggle("Exclude comments", "Skip double-percent and HTML comments in length counts.", "excludeComments"),
+			this.toggle("Exclude fenced code", "Skip backtick and tilde code blocks in length counts.", "excludeCode"),
 			this.appearanceDefinitions(),
 			this.paletteDefinitions(),
 			this.scopeDefinitions(),
@@ -160,11 +156,40 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 		return { name, desc, render };
 	}
 
+	private numberSetting(name: string, desc: string, key: "targetChars" | "targetWords") {
+		return this.renderSetting(name, desc, (setting) => {
+			setting.addText((text) => {
+				text.inputEl.type = "number";
+				text.inputEl.min = "1";
+				text.setValue(String(this.plugin.settings[key])).onChange(async (value) => {
+					const parsed = Math.round(Number(value));
+					if (!Number.isFinite(parsed) || parsed <= 0) return;
+					this.plugin.settings[key] = parsed;
+					await this.plugin.saveSettings();
+					this.plugin.settingsChanged();
+				});
+			});
+		});
+	}
+
+	private toggle(name: string, desc: string,
+		key: "excludeFrontmatter" | "excludeComments" | "excludeCode" | "showDetails" | "animations") {
+		return this.renderSetting(name, desc, (setting) => {
+			setting.addToggle((toggle) => toggle.setValue(this.plugin.settings[key]).onChange(async (value) => {
+				this.plugin.settings[key] = value;
+				await this.plugin.saveSettings();
+				this.plugin.settingsChanged(key.startsWith("exclude"));
+			}));
+		});
+	}
+
 	private appearanceDefinitions(): SettingDefinitionGroup {
 		return {
 			type: "group",
 			heading: "Appearance",
 			items: [
+				this.toggle("Reveal details", "Inspect the count, remaining work and rule on hover or keyboard focus.", "showDetails"),
+				this.toggle("Animate progress", "Smooth updates and one-time milestones. System reduced motion takes priority.", "animations"),
 				this.renderSetting("Bar thickness", "Height of the progress bar, in pixels.", (setting) => {
 					setting.addSlider((slider) =>
 						slider
@@ -187,14 +212,14 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 								.onChange(async (value) => {
 									this.plugin.settings.highlightOverflow = value;
 									await this.plugin.saveSettings();
-									this.plugin.settingsChanged();
+									this.plugin.settingsChanged(false);
 								})
 						);
 					}
 				),
 				this.renderSetting(
 					"Folder progress bars",
-					"Show an aggregate bar on folders: the average completion of the notes inside.",
+					"Show the average of tracked goals. Inspect the bar for a breakdown including budgets and empty checklists.",
 					(setting) => {
 						setting.addToggle((toggle) =>
 							toggle
@@ -202,14 +227,14 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 								.onChange(async (value) => {
 									this.plugin.settings.showFolderBars = value;
 									await this.plugin.saveSettings();
-									this.plugin.settingsChanged();
+									this.plugin.settingsChanged(false);
 								})
 						);
 					}
 				),
 				this.renderSetting(
 					"Status bar",
-					"Show the active note's character count and completion in the status bar.",
+					"Show the active note’s current measure in the status bar.",
 					(setting) => {
 						setting.addToggle((toggle) =>
 							toggle
@@ -217,7 +242,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 								.onChange(async (value) => {
 									this.plugin.settings.showStatusBar = value;
 									await this.plugin.saveSettings();
-									this.plugin.settingsChanged();
+									this.plugin.settingsChanged(false);
 								})
 						);
 					}
@@ -236,14 +261,14 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 				(setting) => {
 					setting.addDropdown((dropdown) => {
 						for (const palette of this.plugin.settings.palettes) {
-							dropdown.addOption(palette.name, palette.name);
+							dropdown.addOption(palette.id, palette.name);
 						}
 						dropdown
-							.setValue(this.plugin.defaultPalette().name)
+							.setValue(this.plugin.defaultPalette().id)
 							.onChange(async (value) => {
 								this.plugin.settings.defaultPalette = value;
 								await this.plugin.saveSettings();
-								this.plugin.settingsChanged();
+								this.plugin.settingsChanged(false);
 							});
 					});
 				}
@@ -257,12 +282,14 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 							let name = "New palette";
 							for (
 								let i = 2;
-								this.plugin.settings.palettes.some((palette) => palette.name === name);
+								findPalette(this.plugin.settings.palettes, name);
 								i++
 							) {
 								name = `New palette ${i}`;
 							}
 							this.plugin.settings.palettes.push({
+								id: "palette-" + crypto.randomUUID(),
+								aliases: [],
 								name,
 								light: {
 									start: "#c32222",
@@ -317,19 +344,22 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 			row.setClass("ofp-palette-dark");
 			row.controlEl.createSpan({ cls: "ofp-palette-label", text: "Dark" });
 		} else {
-			row.addText((text) =>
-				text
-					.setPlaceholder("Palette name")
-					.setValue(palette.name)
-					.onChange(async (value) => {
-						const newName = value.trim();
-						if (!newName) return;
-						this.renamePaletteReferences(palette.name, newName);
-						palette.name = newName;
-						await this.plugin.saveSettings();
-						this.plugin.settingsChanged();
-					})
-			);
+			row.addText((text) => {
+				text.setPlaceholder("Palette name").setValue(palette.name);
+				text.inputEl.onchange = () => {
+					if (!renamePalette(this.plugin.settings.palettes, palette, text.getValue())) {
+						new Notice("Choose a unique name that is not an existing palette name or alias.");
+						text.setValue(palette.name);
+						return;
+					}
+					text.setValue(palette.name);
+					void this.plugin.saveSettings();
+					this.plugin.settingsChanged(false);
+					for (const option of Array.from(this.containerEl.querySelectorAll("option"))) {
+						if (option.value === palette.id) option.text = palette.name;
+					}
+				};
+			});
 		}
 
 		const colorKeys: (keyof Omit<PaletteColors, "track">)[] = [
@@ -343,7 +373,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 				picker.setValue(colors[key]).onChange(async (value) => {
 					colors[key] = value;
 					await this.plugin.saveSettings();
-					this.plugin.settingsChanged();
+					this.plugin.settingsChanged(false);
 				})
 			);
 		}
@@ -352,7 +382,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 			picker.setValue(colors.track || "#808080").onChange(async (value) => {
 				colors.track = value;
 				await this.plugin.saveSettings();
-				this.plugin.settingsChanged();
+				this.plugin.settingsChanged(false);
 			})
 		);
 		row.addExtraButton((button) =>
@@ -367,7 +397,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 					if (!colors.track) return;
 					colors.track = "";
 					await this.plugin.saveSettings();
-					this.plugin.settingsChanged();
+					this.plugin.settingsChanged(false);
 					this.display();
 				})
 		);
@@ -381,7 +411,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 						.onClick(async () => {
 							palette.dark = { ...palette.light };
 							await this.plugin.saveSettings();
-							this.plugin.settingsChanged();
+							this.plugin.settingsChanged(false);
 							this.display();
 						})
 				);
@@ -395,13 +425,13 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 							new Notice("At least one palette is required.");
 							return;
 						}
-						if (palette.name === this.plugin.settings.defaultPalette) {
+						if (palette.id === this.plugin.settings.defaultPalette) {
 							new Notice("Pick a different default palette first.");
 							return;
 						}
 						this.plugin.settings.palettes.splice(index, 1);
 						await this.plugin.saveSettings();
-						this.plugin.settingsChanged();
+						this.plugin.settingsChanged(false);
 						this.display();
 					})
 			);
@@ -413,19 +443,10 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 					.onClick(async () => {
 						delete palette.dark;
 						await this.plugin.saveSettings();
-						this.plugin.settingsChanged();
+						this.plugin.settingsChanged(false);
 						this.display();
 					})
 			);
-		}
-	}
-
-	private renamePaletteReferences(oldName: string, newName: string) {
-		if (this.plugin.settings.defaultPalette === oldName) {
-			this.plugin.settings.defaultPalette = newName;
-		}
-		for (const rule of this.plugin.settings.folderRules) {
-			if (rule.palette === oldName) rule.palette = newName;
 		}
 	}
 
@@ -436,15 +457,26 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 			type: "group",
 			heading: "Scope",
 			items: [
+				this.renderSetting("Default visibility", "Showing one folder never changes this baseline. The nearest folder rule wins.", (setting) => {
+					setting.addDropdown((dropdown) =>
+						dropdown.addOption("all", "Whole vault").addOption("selected", "Only included items")
+							.setValue(this.plugin.settings.scopeBase)
+							.onChange(async (value) => {
+								this.plugin.settings.scopeBase = value === "selected" ? "selected" : "all";
+								await this.plugin.saveSettings();
+								this.plugin.settingsChanged();
+							})
+					);
+				}),
 				...this.pathListDefinitions(
 					"Included folders",
-					"If any folders are listed, progress bars only appear inside them (plus explicitly included files). Leave empty to include the whole vault.",
+					"Show these folders even inside an excluded parent. Choose only included items above to use this list as a baseline.",
 					this.plugin.settings.includedFolders,
 					"folder"
 				),
 				...this.pathListDefinitions(
 					"Excluded folders",
-					"Notes inside these folders never get progress bars, unless a file-level or frontmatter override includes them.",
+					"Hide these folders unless a more specific rule, note property, or explicit file override includes them.",
 					this.plugin.settings.excludedFolders,
 					"folder"
 				),
@@ -548,9 +580,17 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 						);
 					}
 				),
+				this.renderSetting("Preset property", "Per-note preset: characters, draft, budget, checklist, or readiness. Empty disables.", (setting) => {
+					setting.addText((text) => text.setPlaceholder(DEFAULT_SETTINGS.modeProperty)
+						.setValue(this.plugin.settings.modeProperty).onChange(async (value) => {
+							this.plugin.settings.modeProperty = value.trim();
+							await this.plugin.saveSettings();
+							this.plugin.settingsChanged();
+						}));
+				}),
 				this.renderSetting(
 					"Manual progress property",
-					"Use this frontmatter property for a manual completion percentage from 1 to 100. Decimal values are supported and override character-based progress. Empty disables.",
+					"Use this frontmatter property for a manual completion percentage from 0 to 100. Decimal values are supported and override the automatic preset. Empty disables.",
 					(setting) => {
 						setting.addText((text) =>
 							text
@@ -566,7 +606,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 				),
 				this.renderSetting(
 					"Target property",
-					"Per-note target character count, e.g. progress-target: 5000. Wins over folder targets. Empty disables.",
+					"Per-note length target in the preset’s units, e.g. progress-target: 5000. Wins over folder targets. Empty disables.",
 					(setting) => {
 						setting.addText((text) =>
 							text
@@ -582,7 +622,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 				),
 				this.renderSetting(
 					"Palette property",
-					"Per-note palette by name, e.g. progress-palette: Ocean. Wins over folder palettes. Empty disables.",
+					"Per-note palette by name, alias or ID, e.g. progress-palette: Ocean. Wins over folder palettes. Empty disables.",
 					(setting) => {
 						setting.addText((text) =>
 							text
@@ -605,8 +645,8 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 	private folderRuleDefinitions(): SettingDefinitionGroup {
 		const items: SettingDefinitionRender[] = [
 			this.renderSetting(
-				"Per-folder target and palette",
-				"Give specific folders their own target character count and/or color palette. The nearest ancestor override wins. Also available from the folder context menu.",
+				"Per-folder presets",
+				"Choose a folder, preset, length target, palette, and optional readiness headings. Empty fields inherit. Drafts use words; goals and budgets use characters.",
 				(setting) => {
 					setting.addButton((button) =>
 						button.setButtonText("Add override").onClick(async () => {
@@ -626,6 +666,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 				render: (row) => {
 					row.setName("");
 					row.setClass("ofp-list-item");
+					row.setClass("ofp-folder-rule");
 					let suggest: FolderSuggest | null = null;
 					row.addSearch((search) => {
 						suggest = new FolderSuggest(this.app, search.inputEl);
@@ -638,10 +679,21 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 								this.plugin.settingsChanged();
 							});
 					});
+					row.addDropdown((dropdown) => {
+						dropdown.addOption("", "Inherit preset");
+						for (const [key, label] of Object.entries(MODE_LABELS)) dropdown.addOption(key, label);
+						dropdown.setValue(rule.mode ?? "").onChange(async (value) => {
+							rule.mode = parseMode(value);
+							await this.plugin.saveSettings();
+							this.plugin.settingsChanged();
+						});
+					});
 					row.addText((text) => {
 						text.inputEl.type = "number";
+						text.inputEl.min = "1";
+						text.inputEl.ariaLabel = "Length target";
 						text
-							.setPlaceholder(String(this.plugin.settings.targetChars))
+							.setPlaceholder("Target")
 							.setValue(rule.target ? String(rule.target) : "")
 							.onChange(async (value) => {
 								const parsed = Math.round(Number(value));
@@ -655,7 +707,7 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 					row.addDropdown((dropdown) => {
 						dropdown.addOption("", "Inherit palette");
 						for (const palette of this.plugin.settings.palettes) {
-							dropdown.addOption(palette.name, palette.name);
+							dropdown.addOption(palette.id, palette.name);
 						}
 						dropdown.setValue(rule.palette ?? "").onChange(async (value) => {
 							if (value) rule.palette = value;
@@ -663,6 +715,18 @@ export class FilesProgressSettingTab extends PluginSettingTab {
 							await this.plugin.saveSettings();
 							this.plugin.settingsChanged();
 						});
+					});
+					row.addText((text) => {
+						text.inputEl.ariaLabel = "Required sections";
+						text.setPlaceholder("Headings (readiness)").setValue(rule.sections?.join(", ") ?? "");
+						text.inputEl.onchange = () => {
+							const names = sectionList(text.getValue().split(","));
+							if (names.length) rule.sections = names;
+							else delete rule.sections;
+							text.setValue(names.join(", "));
+							void this.plugin.saveSettings();
+							this.plugin.settingsChanged();
+						};
 					});
 					row.addExtraButton((button) =>
 						button

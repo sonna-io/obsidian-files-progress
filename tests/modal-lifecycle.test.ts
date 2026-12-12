@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { normalizeSettings } from "../src/types";
 
 const renderedText: string[] = [];
+const changeHandlers: Array<(value: string) => void> = [];
 const clickHandlers: Array<() => unknown> = [];
 
 function component() {
@@ -9,6 +10,12 @@ function component() {
 	const proxy = new Proxy(target, {
 		get(object, property) {
 			if (property in object) return object[property as string];
+			if (property === "onChange") {
+				return (callback: (value: string) => void) => {
+					changeHandlers.push(callback);
+					return proxy;
+				};
+			}
 			if (property === "onClick") {
 				return (callback: () => unknown) => {
 					clickHandlers.push(callback);
@@ -89,14 +96,49 @@ function plugin() {
 	return {
 		app: {},
 		settings,
+		tracker: { rules: { profile: () => ({ mode: "characters", target: 3600 }) } },
 		defaultPalette: () => settings.palettes[0],
 		applyProgressPatch: vi.fn(async () => undefined),
 	};
 }
 
 describe("progress modal lifecycle", () => {
+	beforeEach(() => {
+		changeHandlers.length = 0;
+		clickHandlers.length = 0;
+	});
+
+	it("submits zero as a valid manual override rather than clearing or rejecting it", async () => {
+		const { BulkProgressModal } = await import("../src/modals");
+		const items = [{ kind: "file" as const, path: "Note.md" }];
+		const instance = plugin();
+		new BulkProgressModal(instance as never, items, "manual").open();
+		changeHandlers[1]("0");
+		await clickHandlers.at(-1)?.();
+		expect(instance.applyProgressPatch).toHaveBeenCalledWith(items, expect.objectContaining({
+			manual: { mode: "set", value: 0 }, preset: { mode: "unchanged" },
+		}));
+	});
+
+	it("configures a folder's readiness requirements without applying a manual override", async () => {
+		const { BulkProgressModal } = await import("../src/modals");
+		const items = [{ kind: "folder" as const, path: "Research" }];
+		const instance = plugin();
+		new BulkProgressModal(instance as never, items).open();
+		const [visibility, preset, sectionMode, names] = changeHandlers;
+		visibility("show");
+		preset("readiness");
+		sectionMode("set");
+		names("Sources, Analysis, sources");
+		await clickHandlers.at(-1)?.();
+		expect(instance.applyProgressPatch).toHaveBeenCalledWith(items, expect.objectContaining({
+			scope: "show", preset: { mode: "set", value: "readiness" },
+			sections: { mode: "set", value: ["Sources", "Analysis"] }, manual: { mode: "unchanged" },
+		}));
+	});
+
 	it("keeps selected items when Obsidian initializes its internal selection field", async () => {
-		const { BulkProgressModal, ClearProgressOverridesModal } = await import("../src/main");
+		const { BulkProgressModal, ClearProgressOverridesModal } = await import("../src/modals");
 		const items = [{ kind: "file" as const, path: "Note.md" }];
 
 		expect(() => new BulkProgressModal(plugin() as never, items).open()).not.toThrow();
@@ -109,6 +151,8 @@ describe("progress modal lifecycle", () => {
 		await clickHandlers.at(-1)?.();
 		expect(clearPlugin.applyProgressPatch).toHaveBeenCalledWith(items, {
 			scope: "clear",
+			preset: { mode: "clear" },
+			sections: { mode: "clear" },
 			manual: { mode: "clear" },
 			target: { mode: "clear" },
 			palette: { mode: "clear" },

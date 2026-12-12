@@ -9,6 +9,8 @@ import {
 
 describe("parseManualProgress", () => {
 	it.each([
+		[0, 0],
+		["0", 0],
 		[1, 1],
 		[42.5, 42.5],
 		[100, 100],
@@ -32,10 +34,8 @@ describe("parseManualProgress", () => {
 		Number.NaN,
 		Number.POSITIVE_INFINITY,
 		Number.NEGATIVE_INFINITY,
-		0,
 		-1,
 		100.0001,
-		"0",
 		"101",
 	])("rejects out-of-range or non-scalar input %#", (value) => {
 		expect(parseManualProgress(value)).toBeUndefined();
@@ -68,7 +68,7 @@ describe("resolveCompletion", () => {
 	});
 
 	it("falls back to the established character ratio for an invalid override", () => {
-		const completion = resolveCompletion(7_200, 3_600, 0);
+		const completion = resolveCompletion(7_200, 3_600, -1);
 
 		expect(completion).toEqual({ target: 3_600, ratio: 2 });
 		expect("manualPercent" in completion).toBe(false);
@@ -157,6 +157,8 @@ describe("normalizeSettings", () => {
 
 		expect(settings.palettes).toEqual([
 			{
+				id: "Legacy",
+				aliases: [],
 				name: "Legacy",
 				light: {
 					start: "#111111",

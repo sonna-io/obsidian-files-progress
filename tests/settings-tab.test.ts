@@ -105,5 +105,9 @@ describe("FilesProgressSettingTab", () => {
 		expect(plugin.settings.manualProgressProperty).toBe("progress-percent");
 		expect(renderedNames).toContain("Frontmatter properties");
 		expect(renderedNames).toContain("Manual progress property");
+		expect(renderedNames).toEqual(expect.arrayContaining([
+			"Default preset", "Word target", "Required sections", "Exclude comments", "Exclude fenced code",
+			"Preset property", "Default visibility", "Reveal details", "Animate progress", "Per-folder presets",
+		]));
 	});
 });

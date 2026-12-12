@@ -1,9 +1,9 @@
 {
 	"id": "files-progress",
 	"name": "Files Progress",
-	"version": "1.5.0",
+	"version": "1.6.0",
 	"minAppVersion": "1.5.7",
-	"description": "Tiny progress bars in the file explorer showing how full each note is, relative to a target character count.",
+	"description": "Track writing goals, length limits, tasks, and required sections in the file explorer and a filterable sidebar.",
 	"author": "Walter",
 	"isDesktopOnly": false
 }

@@ -1,29 +1,27 @@
 import {
-	Modal,
 	Menu,
 	Notice,
 	Plugin,
-	Setting,
 	TFile,
 	TFolder,
 } from "obsidian";
 import type { TAbstractFile } from "obsidian";
 import {
 	BUILT_IN_PALETTES,
-	Completion,
 	DEFAULT_SETTINGS,
 	FilesProgressSettings,
-	FolderRule,
 	Palette,
-	formatManualPercent,
-	isDarkTheme,
+	findPalette,
 	normalizeSettings,
-	paletteColor,
-	parseManualProgress,
 	parentPath,
-	resolveCompletion,
-	resolveColors,
 } from "./types";
+import { details, percentLabel } from "./metrics";
+import type { NextFilter } from "./metrics";
+import { clearAppearance, setAppearance } from "./presentation";
+import type { Milestone } from "./presentation";
+import { Explorer } from "./explorer";
+import { Tracker } from "./tracker";
+import { BulkProgressModal, ClearProgressOverridesModal, DetailModal } from "./modals";
 import { FilesProgressSettingTab } from "./settings-tab";
 import { ProgressView, VIEW_TYPE_PROGRESS } from "./view";
 import {
@@ -37,36 +35,19 @@ import type {
 	ProgressSelectionItem,
 } from "./progress-actions";
 
-/** Minimal shape of the (undocumented) file explorer view internals we rely on. */
-interface FileExplorerItem {
-	selfEl?: HTMLElement;
-	titleEl?: HTMLElement;
-}
-
-interface FileExplorerView {
-	fileItems?: Record<string, FileExplorerItem>;
-	containerEl?: HTMLElement;
-}
-
-interface FolderAggregate {
-	sum: number;
-	n: number;
-}
-
-const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export default class FilesProgressPlugin extends Plugin {
 	settings: FilesProgressSettings = DEFAULT_SETTINGS;
-	readonly counts = new Map<string, number>();
+	tracker!: Tracker;
 
-	private pendingReads = new Set<string>();
-	private observers: { observer: MutationObserver; el: HTMLElement }[] = [];
-	private refreshQueued = false;
+	private explorers = new Map<HTMLElement, Explorer>();
 	private statusBarEl: HTMLElement | null = null;
+	private scanTimer?: number;
+	private ready = false;
+	private stopped = false;
 
 	onload() {
 		void this.initialize();
@@ -74,6 +55,10 @@ export default class FilesProgressPlugin extends Plugin {
 
 	private async initialize() {
 		await this.loadSettings();
+		if (this.stopped) return;
+		this.tracker = new Tracker(this.app.vault, this.settings,
+			(path, key) => this.frontmatterValue(path, key),
+			(path, milestone) => this.publish(path, milestone));
 		this.addSettingTab(new FilesProgressSettingTab(this.app, this));
 		this.applyBarThickness();
 
@@ -82,50 +67,28 @@ export default class FilesProgressPlugin extends Plugin {
 
 		this.statusBarEl = this.addStatusBarItem();
 		this.statusBarEl.addClass("mod-clickable");
-		this.statusBarEl.setAttr("aria-label", "Files progress: characters / target");
+		this.statusBarEl.setAttr("aria-label", "Open files progress");
 		this.statusBarEl.onClickEvent(() => void this.activateView());
 		this.statusBarEl.hide();
 
-		// Fires on every content change of a markdown file and hands us the new
-		// content, so no extra disk read is needed. Frontmatter edits also land
-		// here, which keeps scope/manual/target/palette properties live.
-		this.registerEvent(
-			this.app.metadataCache.on("changed", (file, data) => {
-				this.counts.set(file.path, this.countChars(data));
-				this.updateFile(file.path);
-				if (this.settings.showFolderBars) this.scheduleRefresh();
-				if (this.app.workspace.getActiveFile()?.path === file.path) {
-					this.updateStatusBar();
-				}
-			})
-		);
-
-		this.registerEvent(
-			this.app.vault.on("create", (file) => {
-				if (file instanceof TFile && file.extension === "md" && !this.counts.has(file.path)) {
-					void this.readCount(file);
-				}
-			})
-		);
-
-		this.registerEvent(
-			this.app.vault.on("delete", (file) => {
-				this.counts.delete(file.path);
-				this.scheduleRefresh();
-				this.notifyView();
-			})
-		);
-
-		this.registerEvent(
-			this.app.vault.on("rename", (file, oldPath) => {
-				const count = this.counts.get(oldPath);
-				this.counts.delete(oldPath);
-				if (count !== undefined) this.counts.set(file.path, count);
-				this.fixPathsOnRename(file.path, oldPath);
-				this.scheduleRefresh();
-				this.notifyView();
-			})
-		);
+		this.registerEvent(this.app.metadataCache.on("changed", (file, data) => {
+			if (this.ready && file.extension === "md") this.tracker.edit(file.path, data);
+		}));
+		this.registerEvent(this.app.vault.on("create", (file) => {
+			if (this.ready && file instanceof TFile && file.extension === "md") {
+				void this.tracker.syncFile(file);
+			}
+		}));
+		this.registerEvent(this.app.vault.on("delete", (file) => {
+			if (file instanceof TFolder) this.queueScan();
+			else this.tracker.remove(file.path);
+		}));
+		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+			this.fixPathsOnRename(file.path, oldPath);
+			if (!this.ready) return;
+			if (file instanceof TFile) void this.tracker.syncFile(file, oldPath);
+			else this.queueScan();
+		}));
 
 		// Catches newly created explorer leaves and deferred views finishing loading.
 		this.registerEvent(
@@ -136,8 +99,7 @@ export default class FilesProgressPlugin extends Plugin {
 		// (including "adapt to system" switches).
 		this.registerEvent(
 			this.app.workspace.on("css-change", () => {
-				this.scheduleRefresh();
-				this.notifyView();
+				this.publish();
 			})
 		);
 
@@ -168,6 +130,11 @@ export default class FilesProgressPlugin extends Plugin {
 			callback: () => void this.activateView(),
 		});
 		this.addCommand({
+			id: "next-notes",
+			name: "Open next notes",
+			callback: () => void this.activateView("closest"),
+		});
+		this.addCommand({
 			id: "toggle-file",
 			name: "Toggle progress bar for active note",
 			checkCallback: (checking) => {
@@ -179,21 +146,20 @@ export default class FilesProgressPlugin extends Plugin {
 		});
 
 		this.app.workspace.onLayoutReady(() => {
+			if (this.stopped) return;
+			this.ready = true;
 			this.attachToExplorers();
 			void this.scanVault();
 		});
 	}
 
 	onunload() {
-		for (const { observer } of this.observers) observer.disconnect();
-		for (const doc of this.pluginDocuments()) {
-			doc.body.style.removeProperty("--ofp-thickness");
-			for (const bar of Array.from(doc.querySelectorAll(".ofp-bar"))) bar.remove();
-			for (const host of Array.from(doc.querySelectorAll(".ofp-host"))) {
-				host.removeClass("ofp-host");
-			}
-		}
-		this.observers = [];
+		this.stopped = true;
+		this.tracker?.stop();
+		if (this.scanTimer !== undefined) window.clearTimeout(this.scanTimer);
+		for (const doc of this.pluginDocuments()) clearAppearance(doc);
+		for (const explorer of this.explorers.values()) explorer.destroy();
+		this.explorers.clear();
 	}
 
 	async loadSettings() {
@@ -206,25 +172,42 @@ export default class FilesProgressPlugin extends Plugin {
 	}
 
 	applyBarThickness() {
-		for (const doc of this.pluginDocuments()) {
-			doc.body.style.setProperty("--ofp-thickness", `${this.settings.barThickness}px`);
-		}
+		for (const doc of this.pluginDocuments()) setAppearance(doc, this.settings);
 	}
 
 	private pluginDocuments(): Set<Document> {
-		const documents = new Set([activeDocument, ...this.observers.map(({ el }) => el.doc)]);
+		const documents = new Set([activeDocument, ...Array.from(this.explorers.keys(), (el) => el.doc)]);
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_PROGRESS)) {
 			if (leaf.view instanceof ProgressView) documents.add(leaf.view.contentEl.doc);
 		}
 		return documents;
 	}
 
-	/** Re-apply everything after a settings change. */
-	settingsChanged() {
+	settingsChanged(reindex = true) {
 		this.applyBarThickness();
-		this.scheduleRefresh();
-		this.updateStatusBar();
-		this.notifyView();
+		this.tracker.refreshRules();
+		if (reindex) this.queueScan();
+		else this.publish();
+	}
+
+	private queueScan() {
+		if (this.scanTimer !== undefined) window.clearTimeout(this.scanTimer);
+		this.scanTimer = window.setTimeout(() => void this.scanVault(), 120);
+	}
+
+	async scanVault(force = false) {
+		if (this.scanTimer !== undefined) window.clearTimeout(this.scanTimer);
+		this.scanTimer = undefined;
+		await this.tracker.scan(force);
+	}
+
+	private publish(path?: string, milestone?: Milestone) {
+		if (this.stopped) return;
+		for (const explorer of this.explorers.values()) explorer.refresh(path, milestone);
+		if (!path || path === this.app.workspace.getActiveFile()?.path) this.updateStatusBar();
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_PROGRESS)) {
+			if (leaf.view instanceof ProgressView) leaf.view.requestRender(path, milestone);
+		}
 	}
 
 	private menuSelection(files: TAbstractFile[]): ProgressSelectionItem[] {
@@ -248,6 +231,14 @@ export default class FilesProgressPlugin extends Plugin {
 		const selection = this.menuSelection(files);
 		if (!selection.length) return;
 		if (source !== VIEW_TYPE_PROGRESS) menu.addSeparator();
+		if (selection.length === 1) {
+			const { path } = selection[0];
+			const index = this.tracker.index;
+			if (index.notes.has(path) || index.folders.has(path)) {
+				menu.addItem((item) => item.setTitle("Progress details").setIcon("info")
+					.onClick(() => new DetailModal(this, path).open()));
+			}
+		}
 		const actions = progressMenuActions(
 			selection,
 			selection.every((item) => this.isIncluded(item.path))
@@ -305,6 +296,7 @@ export default class FilesProgressPlugin extends Plugin {
 		const touchesFrontmatter =
 			touchesFiles &&
 			(patch.scope === "clear" ||
+				patch.preset.mode !== "unchanged" ||
 				patch.manual.mode !== "unchanged" ||
 				patch.target.mode !== "unchanged" ||
 				patch.palette.mode !== "unchanged");
@@ -315,13 +307,14 @@ export default class FilesProgressPlugin extends Plugin {
 				return;
 			}
 			const missing = [
-				patch.manual.mode !== "unchanged" && !this.settings.manualProgressProperty.trim()
+				patch.preset.mode === "set" && !this.settings.modeProperty.trim() ? "preset" : "",
+				patch.manual.mode === "set" && !this.settings.manualProgressProperty.trim()
 					? "manual progress"
 					: "",
-				patch.target.mode !== "unchanged" && !this.settings.targetProperty.trim()
+				patch.target.mode === "set" && !this.settings.targetProperty.trim()
 					? "target"
 					: "",
-				patch.palette.mode !== "unchanged" && !this.settings.paletteProperty.trim()
+				patch.palette.mode === "set" && !this.settings.paletteProperty.trim()
 					? "palette"
 					: "",
 			].filter(Boolean);
@@ -347,7 +340,9 @@ export default class FilesProgressPlugin extends Plugin {
 				selection,
 				patch
 			);
-			this.settingsChanged();
+			if (patch.scope !== "unchanged" || selection.some((item) => item.kind === "folder")) {
+				this.settingsChanged();
+			}
 			if (result.failedFiles.length) {
 				new Notice(
 					`Files Progress updated ${result.updatedFiles} note${
@@ -362,12 +357,6 @@ export default class FilesProgressPlugin extends Plugin {
 
 	// ---------- scope ----------
 
-	private matchesFolder(path: string, folderRaw: string): boolean {
-		const folder = folderRaw.trim().replace(/^\/+|\/+$/g, "");
-		if (!folder) return false;
-		return path === folder || path.startsWith(folder + "/");
-	}
-
 	frontmatterValue(path: string, property: string): unknown {
 		const key = property.trim();
 		if (!key) return undefined;
@@ -378,6 +367,7 @@ export default class FilesProgressPlugin extends Plugin {
 	frontmatterPropertyConflict(): string | undefined {
 		const entries = [
 			["Scope", this.settings.scopeProperty],
+			["Preset", this.settings.modeProperty],
 			["Manual progress", this.settings.manualProgressProperty],
 			["Target", this.settings.targetProperty],
 			["Palette", this.settings.paletteProperty],
@@ -393,40 +383,14 @@ export default class FilesProgressPlugin extends Plugin {
 		return undefined;
 	}
 
-	/**
-	 * Scope precedence, most specific first:
-	 * excluded files > included files > frontmatter scope property >
-	 * excluded folders > included folders > default (in scope).
-	 */
 	isIncluded(path: string): boolean {
-		const s = this.settings;
-		if (s.excludedFiles.some((f) => f.trim() === path)) return false;
-		if (s.includedFiles.some((f) => f.trim() === path)) return true;
-		const scopeKey = s.scopeProperty.trim();
-		if (scopeKey) {
-			const value = this.frontmatterValue(path, scopeKey);
-			if (value !== undefined && value !== null) {
-				return !(value === false || value === "false" || value === "no" || value === 0);
-			}
-		}
-		if (s.excludedFolders.some((f) => this.matchesFolder(path, f))) return false;
-		const included = s.includedFolders.filter((f) => f.trim());
-		if (included.length && !included.some((f) => this.matchesFolder(path, f))) return false;
-		return true;
+		return this.tracker.rules.includes(path);
 	}
 
-	/** Add or remove a file-level scope override so the bar toggles. */
 	async toggleFileScope(path: string) {
-		const s = this.settings;
-		if (this.isIncluded(path)) {
-			s.includedFiles = s.includedFiles.filter((f) => f.trim() !== path);
-			if (this.isIncluded(path)) s.excludedFiles.push(path);
-		} else {
-			s.excludedFiles = s.excludedFiles.filter((f) => f.trim() !== path);
-			if (!this.isIncluded(path)) s.includedFiles.push(path);
-		}
-		await this.saveSettings();
-		this.settingsChanged();
+		await this.applyProgressPatch([{ kind: "file", path }], {
+			...UNCHANGED_PATCH, scope: this.isIncluded(path) ? "hide" : "show",
+		});
 	}
 
 	/** Keep scope lists and folder rules valid when files/folders are renamed. */
@@ -450,51 +414,14 @@ export default class FilesProgressPlugin extends Plugin {
 		s.includedFolders = s.includedFolders.map(fix);
 		s.excludedFolders = s.excludedFolders.map(fix);
 		for (const rule of s.folderRules) rule.path = fix(rule.path);
-		if (changed) void this.saveSettings();
-	}
-
-	// ---------- targets ----------
-
-	private folderRule(dir: string): FolderRule | undefined {
-		return this.settings.folderRules.find(
-			(r) => r.path.trim().replace(/^\/+|\/+$/g, "") === dir
-		);
-	}
-
-	targetFor(filePath: string): number {
-		const key = this.settings.targetProperty.trim();
-		if (key) {
-			const raw = this.frontmatterValue(filePath, key);
-			if (raw !== undefined && raw !== null) {
-				const parsed = Math.round(Number(raw));
-				if (Number.isFinite(parsed) && parsed > 0) return parsed;
-			}
+		if (changed) {
+			this.tracker.refreshRules();
+			void this.saveSettings();
 		}
-		return this.targetForFolder(parentPath(filePath));
 	}
-
-	targetForFolder(dir: string): number {
-		while (dir) {
-			const rule = this.folderRule(dir);
-			if (rule?.target && rule.target > 0) return rule.target;
-			dir = parentPath(dir);
-		}
-		return this.settings.targetChars;
-	}
-
-	completionFor(filePath: string, count: number): Completion {
-		const target = this.targetFor(filePath);
-		const key = this.settings.manualProgressProperty.trim();
-		const manualValue = key ? this.frontmatterValue(filePath, key) : undefined;
-		return resolveCompletion(count, target, manualValue);
-	}
-
-	// ---------- palettes ----------
 
 	private findPalette(name: unknown): Palette | undefined {
-		if (typeof name !== "string" || !name.trim()) return undefined;
-		const q = name.trim().toLowerCase();
-		return this.settings.palettes.find((p) => p.name.trim().toLowerCase() === q);
+		return findPalette(this.settings.palettes, name);
 	}
 
 	defaultPalette(): Palette {
@@ -517,759 +444,52 @@ export default class FilesProgressPlugin extends Plugin {
 
 	paletteForFolder(dir: string): Palette {
 		while (dir) {
-			const palette = this.findPalette(this.folderRule(dir)?.palette);
+			const palette = this.findPalette(this.tracker.rules.folder(dir)?.palette);
 			if (palette) return palette;
 			dir = parentPath(dir);
 		}
 		return this.defaultPalette();
 	}
 
-	// ---------- character counting ----------
-
-	countChars(content: string): number {
-		let text = content;
-		if (this.settings.excludeFrontmatter) {
-			text = text.replace(FRONTMATTER_RE, "");
-		}
-		return text.length;
-	}
-
-	private async readCount(file: TFile) {
-		if (this.pendingReads.has(file.path)) return;
-		this.pendingReads.add(file.path);
-		try {
-			const content = await this.app.vault.cachedRead(file);
-			this.counts.set(file.path, this.countChars(content));
-			this.updateFile(file.path);
-		} catch {
-			// File vanished mid-read; it stays undecorated.
-		} finally {
-			this.pendingReads.delete(file.path);
-		}
-	}
-
-	async scanVault(force = false) {
-		const queue = this.app.vault
-			.getMarkdownFiles()
-			.filter((file) => force || !this.counts.has(file.path));
-		const worker = async () => {
-			for (let file = queue.pop(); file; file = queue.pop()) {
-				await this.readCount(file);
-			}
-		};
-		await Promise.all(Array.from({ length: 8 }, worker));
-		this.scheduleRefresh();
-		this.updateStatusBar();
-	}
-
-	// ---------- status bar ----------
-
 	updateStatusBar() {
 		const el = this.statusBarEl;
 		if (!el) return;
 		const file = this.app.workspace.getActiveFile();
-		if (
-			!this.settings.showStatusBar ||
-			!file ||
-			file.extension !== "md" ||
-			!this.isIncluded(file.path)
-		) {
-			el.hide();
-			return;
-		}
-		const count = this.counts.get(file.path);
-		if (count === undefined) {
-			el.hide();
-			return;
-		}
-		const completion = this.completionFor(file.path, count);
-		const pct =
-			completion.manualPercent !== undefined
-				? formatManualPercent(completion.manualPercent)
-				: String(Math.round(completion.ratio * 100));
-		const source = completion.manualPercent !== undefined ? `${pct}% manual · ` : "";
-		el.setText(
-			completion.manualPercent !== undefined
-				? `${source}${count.toLocaleString()} / ${completion.target.toLocaleString()}`
-				: `${count.toLocaleString()} / ${completion.target.toLocaleString()} · ${pct}%`
-		);
+		const p = file && this.tracker.index.notes.get(file.path);
+		if (!this.settings.showStatusBar || !p) return el.hide();
+		const info = details(p);
+		el.setText(p.manualPercent !== undefined || !p.target ? info.title : info.title + " · " + percentLabel(p));
+		el.setAttr("aria-label", info.reason + " · " + info.source);
 		el.show();
 	}
 
-	// ---------- progress view ----------
-
-	async activateView() {
-		const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_PROGRESS);
-		if (existing.length) {
-			this.app.workspace.revealLeaf(existing[0]);
-			return;
-		}
-		const leaf = this.app.workspace.getRightLeaf(false);
+	async activateView(filter?: NextFilter) {
+		const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_PROGRESS)[0] ??
+			this.app.workspace.getRightLeaf(false);
 		if (!leaf) return;
-		await leaf.setViewState({ type: VIEW_TYPE_PROGRESS, active: true });
-		this.app.workspace.revealLeaf(leaf);
-	}
-
-	notifyView() {
-		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_PROGRESS)) {
-			if (leaf.view instanceof ProgressView) leaf.view.requestRender();
+		if (leaf.getViewState().type !== VIEW_TYPE_PROGRESS) {
+			await leaf.setViewState({ type: VIEW_TYPE_PROGRESS, active: true });
 		}
-	}
-
-	// ---------- explorer integration ----------
-
-	private explorerViews(): FileExplorerView[] {
-		return this.app.workspace
-			.getLeavesOfType("file-explorer")
-			.map((leaf) => leaf.view as unknown as FileExplorerView)
-			.filter((view) => Boolean(view?.fileItems));
+		await Promise.resolve(this.app.workspace.revealLeaf(leaf));
+		if (filter && leaf.view instanceof ProgressView) leaf.view.setFilter(filter);
 	}
 
 	private attachToExplorers() {
-		for (const view of this.explorerViews()) {
-			const el = view.containerEl;
-			if (!el || this.observers.some((entry) => entry.el === el)) continue;
-			el.doc.body.style.setProperty("--ofp-thickness", `${this.settings.barThickness}px`);
-			const observer = new MutationObserver((mutations) => {
-				// Re-decorate when the explorer renders new rows (folder expand,
-				// new files, sort changes) — but ignore our own bar insertions.
-				for (const mutation of mutations) {
-					for (const node of Array.from(mutation.addedNodes)) {
-						if (
-							node.instanceOf(HTMLElement) &&
-							!node.hasClass("ofp-bar") &&
-							!node.hasClass("ofp-fill")
-						) {
-							this.scheduleRefresh();
-							return;
-						}
-					}
-				}
-			});
-			observer.observe(el, { childList: true, subtree: true });
-			this.observers.push({ observer, el });
+		const live = new Set<HTMLElement>();
+		for (const leaf of this.app.workspace.getLeavesOfType("file-explorer")) {
+			const el = leaf.view.containerEl;
+			if (!el) continue;
+			live.add(el);
+			const current = this.explorers.get(el);
+			if (current) current.refresh();
+			else this.explorers.set(el, new Explorer(this, el, leaf.view));
 		}
-		this.scheduleRefresh();
-	}
-
-	scheduleRefresh() {
-		if (this.refreshQueued) return;
-		this.refreshQueued = true;
-		window.requestAnimationFrame(() => {
-			this.refreshQueued = false;
-			this.refreshAll();
-		});
-	}
-
-	/** Per-folder mean completion (each file clamped at 100%) for folder bars. */
-	private folderAggregates(): Map<string, FolderAggregate> {
-		const agg = new Map<string, FolderAggregate>();
-		for (const file of this.app.vault.getMarkdownFiles()) {
-			if (!this.isIncluded(file.path)) continue;
-			const count = this.counts.get(file.path);
-			if (count === undefined) continue;
-			const ratio = Math.min(1, this.completionFor(file.path, count).ratio);
-			let dir = parentPath(file.path);
-			while (dir) {
-				const entry = agg.get(dir) ?? { sum: 0, n: 0 };
-				entry.sum += ratio;
-				entry.n++;
-				agg.set(dir, entry);
-				dir = parentPath(dir);
+		for (const [el, explorer] of this.explorers) {
+			if (!live.has(el)) {
+				explorer.destroy();
+				this.explorers.delete(el);
 			}
 		}
-		return agg;
-	}
-
-	private refreshAll() {
-		const folderAgg = this.settings.showFolderBars ? this.folderAggregates() : null;
-		for (const view of this.explorerViews()) {
-			const items = view.fileItems;
-			if (!items) continue;
-			for (const path in items) {
-				this.decorate(items[path], path, folderAgg);
-			}
-		}
-		this.notifyView();
-	}
-
-	private updateFile(path: string) {
-		for (const view of this.explorerViews()) {
-			const item = view.fileItems?.[path];
-			if (item) this.decorate(item, path, null);
-		}
-		this.notifyView();
-	}
-
-	private decorate(
-		item: FileExplorerItem,
-		path: string,
-		folderAgg: Map<string, FolderAggregate> | null
-	) {
-		const el = item.selfEl ?? item.titleEl;
-		if (!el) return;
-
-		if (!path.toLowerCase().endsWith(".md")) {
-			// Folders get an aggregate bar when enabled; anything else gets none.
-			if (folderAgg && path !== "/" && this.isIncluded(path)) {
-				const entry = folderAgg.get(path);
-				const abstract = this.app.vault.getAbstractFileByPath(path);
-				if (entry && entry.n > 0 && abstract instanceof TFolder) {
-					this.applyBar(el, entry.sum / entry.n, true, this.paletteForFolder(path));
-					return;
-				}
-			}
-			this.removeBar(el);
-			return;
-		}
-
-		if (!this.isIncluded(path)) {
-			this.removeBar(el);
-			return;
-		}
-
-		const count = this.counts.get(path);
-		if (count === undefined) {
-			const file = this.app.vault.getAbstractFileByPath(path);
-			if (file instanceof TFile) void this.readCount(file);
-		}
-
-		const ratio = count !== undefined ? this.completionFor(path, count).ratio : 0;
-		this.applyBar(el, ratio, false, this.paletteFor(path));
-	}
-
-	private applyBar(el: HTMLElement, ratio: number, isFolder: boolean, palette: Palette) {
-		el.addClass("ofp-host");
-		let bar = el.querySelector<HTMLElement>(":scope > .ofp-bar");
-		if (!bar) {
-			bar = el.createDiv({ cls: "ofp-bar" });
-		}
-		const fill =
-			bar.querySelector<HTMLElement>(":scope > .ofp-fill") ??
-			bar.createDiv({ cls: "ofp-fill" });
-
-		const highlightOverflow = this.settings.highlightOverflow && !isFolder;
-		const overflow = ratio > 1 && highlightOverflow;
-
-		let widthPct = Math.min(1, ratio) * 100;
-		// Keep a visible sliver for barely-started notes.
-		if (ratio > 0 && widthPct < 3) widthPct = 3;
-
-		const width = `${widthPct.toFixed(1)}%`;
-		const colors = resolveColors(palette, isDarkTheme(el.doc));
-		const color = paletteColor(colors, ratio, highlightOverflow);
-		const track = colors.track.trim();
-
-		// Obsidian indents rows with an inline padding-inline-start; mirror it
-		// so the bar starts exactly under the file name.
-		const inset = el.style.paddingInlineStart || "";
-
-		const signature = `${width}|${color}|${inset}|${isFolder}|${track}`;
-		if (bar.dataset.ofp === signature) return;
-		bar.dataset.ofp = signature;
-
-		if (inset) bar.style.insetInlineStart = inset;
-		fill.style.width = width;
-		fill.style.backgroundColor = color;
-		// Empty string clears the inline override → theme-aware CSS default.
-		bar.style.backgroundColor = track;
-		bar.toggleClass("ofp-overflow", overflow);
-		bar.toggleClass("ofp-folder-bar", isFolder);
-	}
-
-	private removeBar(el: HTMLElement) {
-		el.querySelector(":scope > .ofp-bar")?.remove();
-		el.removeClass("ofp-host");
-	}
-}
-
-function editableFrontmatterText(value: unknown): string {
-	return typeof value === "string" || typeof value === "number" ? String(value) : "";
-}
-
-type BulkModalFocus = "manual" | "target" | "palette";
-type BulkValueMode = "unchanged" | "set" | "clear";
-
-export class BulkProgressModal extends Modal {
-	private scopeMode: BulkProgressPatch["scope"] = "unchanged";
-	private manualMode: BulkValueMode;
-	private targetMode: BulkValueMode;
-	private paletteMode: BulkValueMode;
-	private manualText = "";
-	private targetText = "";
-	private paletteValue: string;
-
-	constructor(
-		private plugin: FilesProgressPlugin,
-		private items: ProgressSelectionItem[],
-		private focus?: BulkModalFocus
-	) {
-		super(plugin.app);
-		this.manualMode = focus === "manual" ? "set" : "unchanged";
-		this.targetMode = focus === "target" ? "set" : "unchanged";
-		this.paletteMode = focus === "palette" ? "set" : "unchanged";
-		this.paletteValue = plugin.defaultPalette().name;
-	}
-
-	onOpen() {
-		const files = this.items.filter((item) => item.kind === "file").length;
-		const folders = this.items.length - files;
-		const summary = [
-			files ? `${files} note${files === 1 ? "" : "s"}` : "",
-			folders ? `${folders} folder${folders === 1 ? "" : "s"}` : "",
-		]
-			.filter(Boolean)
-			.join(" and ");
-		this.setTitle(this.focus ? this.focusTitle() : `Progress settings — ${summary}`);
-
-		if (!this.focus) this.renderScope();
-		if (files && (!this.focus || this.focus === "manual")) this.renderManual(files);
-		if (!this.focus || this.focus === "target") this.renderTarget();
-		if (!this.focus || this.focus === "palette") this.renderPalette();
-
-		new Setting(this.contentEl).addButton((button) =>
-			button
-				.setButtonText("Apply")
-				.setCta()
-				.onClick(() => void this.apply())
-		);
-	}
-
-	private focusTitle(): string {
-		if (this.focus === "manual") return "Set manual progress";
-		if (this.focus === "target") return "Set progress target";
-		return "Set color palette";
-	}
-
-	private addModeOptions(dropdown: { addOption(value: string, display: string): unknown }) {
-		dropdown.addOption("unchanged", "No change");
-		dropdown.addOption("set", "Set");
-		dropdown.addOption("clear", "Clear / inherit");
-	}
-
-	private renderScope() {
-		new Setting(this.contentEl)
-			.setName("Progress visibility")
-			.setDesc("Show or hide the selected items explicitly, or clear their exact scope override.")
-			.addDropdown((dropdown) =>
-				dropdown
-					.addOption("unchanged", "No change")
-					.addOption("show", "Show")
-					.addOption("hide", "Hide")
-					.addOption("clear", "Clear override")
-					.setValue(this.scopeMode)
-					.onChange((value) => (this.scopeMode = value as BulkProgressPatch["scope"]))
-			);
-	}
-
-	private renderManual(fileCount: number) {
-		let inputEl: HTMLInputElement;
-		const setting = new Setting(this.contentEl)
-			.setName("Manual progress")
-			.setDesc(
-				`Applies only to the ${fileCount} explicitly selected note${
-					fileCount === 1 ? "" : "s"
-				}; folders are never expanded.`
-			)
-			.addDropdown((dropdown) => {
-				this.addModeOptions(dropdown);
-				dropdown.setValue(this.manualMode).onChange((value) => {
-					this.manualMode = value as BulkValueMode;
-					inputEl.disabled = this.manualMode !== "set";
-				});
-			})
-			.addText((text) => {
-				inputEl = text.inputEl;
-				text.inputEl.type = "number";
-				text.inputEl.min = "1";
-				text.inputEl.max = "100";
-				text.inputEl.step = "any";
-				text.setPlaceholder("1–100").onChange((value) => (this.manualText = value));
-				text.inputEl.disabled = this.manualMode !== "set";
-			});
-		return setting;
-	}
-
-	private renderTarget() {
-		let inputEl: HTMLInputElement;
-		new Setting(this.contentEl)
-			.setName("Target character count")
-			.setDesc("Notes receive frontmatter; folders receive an exact folder rule.")
-			.addDropdown((dropdown) => {
-				this.addModeOptions(dropdown);
-				dropdown.setValue(this.targetMode).onChange((value) => {
-					this.targetMode = value as BulkValueMode;
-					inputEl.disabled = this.targetMode !== "set";
-				});
-			})
-			.addText((text) => {
-				inputEl = text.inputEl;
-				text.inputEl.type = "number";
-				text.inputEl.min = "1";
-				text.inputEl.step = "1";
-				text.setPlaceholder("Characters").onChange((value) => (this.targetText = value));
-				text.inputEl.disabled = this.targetMode !== "set";
-			});
-	}
-
-	private renderPalette() {
-		let paletteEl: HTMLSelectElement;
-		new Setting(this.contentEl)
-			.setName("Color palette")
-			.setDesc("Notes receive frontmatter; folders receive an exact folder rule.")
-			.addDropdown((dropdown) => {
-				this.addModeOptions(dropdown);
-				dropdown.setValue(this.paletteMode).onChange((value) => {
-					this.paletteMode = value as BulkValueMode;
-					paletteEl.disabled = this.paletteMode !== "set";
-				});
-			})
-			.addDropdown((dropdown) => {
-				paletteEl = dropdown.selectEl;
-				for (const palette of this.plugin.settings.palettes) {
-					dropdown.addOption(palette.name, palette.name);
-				}
-				dropdown
-					.setValue(this.paletteValue)
-					.onChange((value) => (this.paletteValue = value));
-				dropdown.selectEl.disabled = this.paletteMode !== "set";
-			});
-	}
-
-	private async apply() {
-		const manual =
-			this.manualMode === "set" ? parseManualProgress(this.manualText) : undefined;
-		if (this.manualMode === "set" && manual === undefined) {
-			new Notice("Manual progress must be a number from 1 through 100.");
-			return;
-		}
-		const targetNumber = Number(this.targetText);
-		const target = Math.round(targetNumber);
-		if (
-			this.targetMode === "set" &&
-			(!this.targetText.trim() || !Number.isFinite(targetNumber) || target <= 0)
-		) {
-			new Notice("Target character count must be a positive number.");
-			return;
-		}
-		const patch: BulkProgressPatch = {
-			scope: this.scopeMode,
-			manual:
-				this.manualMode === "set"
-					? { mode: "set", value: manual! }
-					: { mode: this.manualMode },
-			target:
-				this.targetMode === "set"
-					? { mode: "set", value: target }
-					: { mode: this.targetMode },
-			palette:
-				this.paletteMode === "set"
-					? { mode: "set", value: this.paletteValue }
-					: { mode: this.paletteMode },
-		};
-		await this.plugin.applyProgressPatch(this.items, patch);
-		this.close();
-	}
-
-	onClose() {
-		this.contentEl.empty();
-	}
-}
-
-export class ClearProgressOverridesModal extends Modal {
-	constructor(
-		private plugin: FilesProgressPlugin,
-		private items: ProgressSelectionItem[]
-	) {
-		super(plugin.app);
-	}
-
-	onOpen() {
-		this.setTitle("Clear progress overrides?");
-		this.contentEl.createEl("p", {
-			text: `Clear Files Progress scope, manual progress, target, and palette overrides for ${this.items.length} selected item${
-				this.items.length === 1 ? "" : "s"
-			}? Folder descendants will not be rewritten.`,
-		});
-		new Setting(this.contentEl)
-			.addButton((button) => button.setButtonText("Cancel").onClick(() => this.close()))
-			.addButton((button) =>
-				button
-					.setButtonText("Clear overrides")
-					.setWarning()
-					.onClick(async () => {
-						await this.plugin.applyProgressPatch(this.items, {
-							scope: "clear",
-							manual: { mode: "clear" },
-							target: { mode: "clear" },
-							palette: { mode: "clear" },
-						});
-						this.close();
-					})
-			);
-	}
-
-	onClose() {
-		this.contentEl.empty();
-	}
-}
-
-/** Modal opened from a note context menu: frontmatter-backed note overrides. */
-export class FileProgressModal extends Modal {
-	constructor(private plugin: FilesProgressPlugin, private file: TFile) {
-		super(plugin.app);
-	}
-
-	onOpen() {
-		this.setTitle(`Progress settings — ${this.file.basename}`);
-		const settings = this.plugin.settings;
-		const manualKey = settings.manualProgressProperty.trim();
-		const targetKey = settings.targetProperty.trim();
-		const paletteKey = settings.paletteProperty.trim();
-		const manualRaw = this.plugin.frontmatterValue(this.file.path, manualKey);
-		const targetRaw = this.plugin.frontmatterValue(this.file.path, targetKey);
-		const paletteRaw = this.plugin.frontmatterValue(this.file.path, paletteKey);
-		let manualValue = editableFrontmatterText(manualRaw);
-		let targetValue = editableFrontmatterText(targetRaw);
-		let paletteValue = typeof paletteRaw === "string" ? paletteRaw : "";
-
-		new Setting(this.contentEl)
-			.setName("Manual progress")
-			.setDesc(
-				manualKey
-					? `Percentage from 1 through 100; decimals are supported. Leave empty to calculate from characters (${manualKey}).`
-					: "Set a manual progress property in the plugin settings before adding an override."
-			)
-			.addText((text) => {
-				text.inputEl.type = "number";
-				text.inputEl.min = "1";
-				text.inputEl.max = "100";
-				text.inputEl.step = "any";
-				text
-					.setPlaceholder("Automatic")
-					.setValue(manualValue)
-					.onChange((value) => (manualValue = value));
-			});
-
-		new Setting(this.contentEl)
-			.setName("Target character count")
-			.setDesc(
-				targetKey
-					? `Leave empty to inherit ${this.plugin
-							.targetForFolder(parentPath(this.file.path))
-							.toLocaleString()} characters (${targetKey}).`
-					: "Set a target property in the plugin settings before adding an override."
-			)
-			.addText((text) => {
-				text.inputEl.type = "number";
-				text.inputEl.min = "1";
-				text.inputEl.step = "1";
-				text
-					.setPlaceholder("Inherit")
-					.setValue(targetValue)
-					.onChange((value) => (targetValue = value));
-			});
-
-		new Setting(this.contentEl)
-			.setName("Color palette")
-			.setDesc(
-				paletteKey
-					? `Leave on “Inherit” to use ${this.plugin.paletteForFolder(parentPath(this.file.path)).name} (${paletteKey}).`
-					: "Set a palette property in the plugin settings before adding an override."
-			)
-			.addDropdown((dropdown) => {
-				dropdown.addOption("", "Inherit");
-				for (const palette of settings.palettes) dropdown.addOption(palette.name, palette.name);
-				if (
-					paletteValue &&
-					!settings.palettes.some((palette) => palette.name === paletteValue)
-				) {
-					dropdown.addOption(paletteValue, `${paletteValue} (missing)`);
-				}
-				dropdown.setValue(paletteValue).onChange((value) => (paletteValue = value));
-			});
-
-		const buttons = new Setting(this.contentEl);
-		buttons.addButton((button) =>
-			button
-				.setButtonText("Save")
-				.setCta()
-				.onClick(() => void this.saveOverrides(manualValue, targetValue, paletteValue))
-		);
-		if (manualRaw !== undefined || targetRaw !== undefined || paletteRaw !== undefined) {
-			buttons.addButton((button) =>
-				button
-					.setButtonText("Clear overrides")
-					.setWarning()
-					.onClick(() => void this.clearOverrides())
-			);
-		}
-	}
-
-	private propertyKeys(): { manual: string; target: string; palette: string } {
-		return {
-			manual: this.plugin.settings.manualProgressProperty.trim(),
-			target: this.plugin.settings.targetProperty.trim(),
-			palette: this.plugin.settings.paletteProperty.trim(),
-		};
-	}
-
-	private validatePropertyKeys(): boolean {
-		const conflict = this.plugin.frontmatterPropertyConflict();
-		if (!conflict) return true;
-		new Notice(`Files Progress: ${conflict} Give each frontmatter setting a unique property.`);
-		return false;
-	}
-
-	private async saveOverrides(manualText: string, targetText: string, palette: string) {
-		if (!this.validatePropertyKeys()) return;
-		const keys = this.propertyKeys();
-		const manual = manualText.trim() === "" ? undefined : parseManualProgress(manualText);
-		if (manualText.trim() !== "" && manual === undefined) {
-			new Notice("Manual progress must be a number from 1 through 100.");
-			return;
-		}
-		const targetNumber = Number(targetText);
-		const roundedTarget = Math.round(targetNumber);
-		const target =
-			targetText.trim() !== "" && Number.isFinite(targetNumber) && roundedTarget > 0
-				? roundedTarget
-				: undefined;
-		if (targetText.trim() !== "" && target === undefined) {
-			new Notice("Target character count must be a positive number.");
-			return;
-		}
-		if ((manual !== undefined && !keys.manual) || (target !== undefined && !keys.target) || (palette && !keys.palette)) {
-			new Notice("Configure the corresponding frontmatter property before saving an override.");
-			return;
-		}
-
-		try {
-			await this.plugin.app.fileManager.processFrontMatter(
-				this.file,
-				(frontmatter: Record<string, unknown>) => {
-					this.setOrDelete(frontmatter, keys.manual, manual);
-					this.setOrDelete(frontmatter, keys.target, target);
-					this.setOrDelete(frontmatter, keys.palette, palette || undefined);
-				}
-			);
-			this.close();
-		} catch {
-			new Notice("Files progress could not update this note's frontmatter.");
-		}
-	}
-
-	private async clearOverrides() {
-		if (!this.validatePropertyKeys()) return;
-		const keys = this.propertyKeys();
-		try {
-			await this.plugin.app.fileManager.processFrontMatter(
-				this.file,
-				(frontmatter: Record<string, unknown>) => {
-					for (const key of Object.values(keys)) {
-						if (key) delete frontmatter[key];
-					}
-				}
-			);
-			this.close();
-		} catch {
-			new Notice("Files progress could not clear this note's frontmatter overrides.");
-		}
-	}
-
-	private setOrDelete(
-		frontmatter: Record<string, unknown>,
-		key: string,
-		value: string | number | undefined
-	) {
-		if (!key) return;
-		if (value === undefined) delete frontmatter[key];
-		else frontmatter[key] = value;
-	}
-
-	onClose() {
-		this.contentEl.empty();
-	}
-}
-
-/** Modal opened from the folder context menu: per-folder target and palette. */
-export class FolderRuleModal extends Modal {
-	private plugin: FilesProgressPlugin;
-	private folderPath: string;
-
-	constructor(plugin: FilesProgressPlugin, folderPath: string) {
-		super(plugin.app);
-		this.plugin = plugin;
-		this.folderPath = folderPath;
-	}
-
-	onOpen() {
-		this.setTitle(`Progress settings — ${this.folderPath}`);
-		const existing = this.plugin.settings.folderRules.find((r) => r.path === this.folderPath);
-		const parent = parentPath(this.folderPath);
-		const inheritedTarget = this.plugin.targetForFolder(parent);
-		const inheritedPalette = this.plugin.paletteForFolder(parent).name;
-		let targetValue = existing?.target ? String(existing.target) : "";
-		let paletteValue = existing?.palette ?? "";
-
-		new Setting(this.contentEl)
-			.setName("Target character count")
-			.setDesc(
-				`Applies to all notes in this folder and its subfolders. Leave empty to inherit (${inheritedTarget.toLocaleString()}).`
-			)
-			.addText((text) =>
-				text.setPlaceholder("Inherit").setValue(targetValue).onChange((v) => (targetValue = v))
-			);
-
-		new Setting(this.contentEl)
-			.setName("Color palette")
-			.setDesc(`Leave on “Inherit” to use the inherited palette (${inheritedPalette}).`)
-			.addDropdown((dropdown) => {
-				dropdown.addOption("", "Inherit");
-				for (const p of this.plugin.settings.palettes) dropdown.addOption(p.name, p.name);
-				dropdown.setValue(paletteValue).onChange((v) => (paletteValue = v));
-			});
-
-		const buttons = new Setting(this.contentEl);
-		buttons.addButton((button) =>
-			button
-				.setButtonText("Save")
-				.setCta()
-				.onClick(async () => {
-					const parsed = Math.round(Number(targetValue));
-					const hasTarget =
-						targetValue.trim() !== "" && Number.isFinite(parsed) && parsed > 0;
-					const s = this.plugin.settings;
-					s.folderRules = s.folderRules.filter((r) => r.path !== this.folderPath);
-					if (hasTarget || paletteValue) {
-						const rule: FolderRule = { path: this.folderPath };
-						if (hasTarget) rule.target = parsed;
-						if (paletteValue) rule.palette = paletteValue;
-						s.folderRules.push(rule);
-					}
-					await this.plugin.saveSettings();
-					this.plugin.settingsChanged();
-					this.close();
-				})
-		);
-		if (existing) {
-			buttons.addButton((button) =>
-				button
-					.setButtonText("Remove override")
-					.setWarning()
-					.onClick(async () => {
-						this.plugin.settings.folderRules = this.plugin.settings.folderRules.filter(
-							(r) => r.path !== this.folderPath
-						);
-						await this.plugin.saveSettings();
-						this.plugin.settingsChanged();
-						this.close();
-					})
-			);
-		}
-	}
-
-	onClose() {
-		this.contentEl.empty();
+		this.applyBarThickness();
 	}
 }

@@ -1,107 +1,255 @@
-/* Files Progress — tiny fullness bars in the file explorer */
-
+/* Files Progress · Obsidian UI colors, independent of the selected bar palette. */
 .ofp-host {
 	position: relative;
 }
 
-.ofp-bar {
-	position: absolute;
-	inset-inline-start: var(--size-4-2, 8px);
-	inset-inline-end: var(--size-4-2, 8px);
-	bottom: 1px;
+.ofp-bar, .ofp-row-track {
+	position: relative;
 	height: var(--ofp-thickness, 2px);
 	border-radius: 999px;
-	background-color: rgba(var(--mono-rgb-100), 0.12);
+	background: rgba(var(--mono-rgb-100), .12);
 	overflow: hidden;
 	pointer-events: none;
+	transform-origin: bottom;
+	transition: transform 155ms cubic-bezier(.2,.75,.3,1), opacity 150ms ease;
+}
+
+.ofp-host > .ofp-bar {
+	position: absolute;
+	inset-inline: var(--size-4-2, 8px);
+	bottom: 1px;
 }
 
 .ofp-fill {
 	height: 100%;
 	width: 0;
 	border-radius: inherit;
-	transition: width 200ms ease, background-color 200ms ease;
+	transition: width 230ms cubic-bezier(.2,.75,.3,1), background-color 200ms ease, opacity 140ms ease;
 }
 
-.ofp-bar.ofp-folder-bar {
-	opacity: 0.55;
+.ofp-folder-bar {
+	opacity: .62;
 }
 
-/* ---------- progress view ---------- */
+.ofp-bar.ofp-no-tasks, .ofp-row-track.ofp-no-tasks {
+	background-image: repeating-linear-gradient(90deg, var(--text-faint) 0 2px, transparent 2px 6px);
+}
 
-.ofp-view {
+.ofp-limit::after, .ofp-is-manual::after {
+	content: "";
+	position: absolute;
+	inset-block: 0;
+	inset-inline-end: 0;
+	width: min(18%, 26px);
+	background: repeating-linear-gradient(120deg, rgba(255,255,255,.9) 0 2px, rgba(0,0,0,.48) 2px 4px);
+}
+
+.ofp-is-manual::after {
+	inset-inline: 0 auto;
+	width: 5px;
+	background: linear-gradient(90deg, var(--text-normal) 0 1px, transparent 1px 3px, var(--text-normal) 3px 4px, transparent 4px);
+}
+
+.ofp-spark {
+	position: absolute;
+	inset-block: 0;
+	inset-inline-end: 0;
+	width: min(45%, 96px);
+	transform-origin: right;
+	background: linear-gradient(to right, transparent, #fff);
+}
+
+.ofp-distribution {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	opacity: 0;
+	transition: opacity 180ms ease;
+}
+
+.ofp-distribution span {
+	box-shadow: inset -1px 0 var(--background-primary);
+}
+
+.ofp-inspecting > :is(.ofp-bar, .ofp-row-track) {
+	transform: scaleY(var(--ofp-lift, 1.5));
+	opacity: 1;
+}
+
+.ofp-inspecting .ofp-folder-bar .ofp-fill,
+.ofp-inspecting .ofp-folder-bar.ofp-limit::after {
+	opacity: 0;
+}
+
+.ofp-inspecting .ofp-distribution {
+	opacity: 1;
+}
+
+/* Hover and focus cards are painted in the corresponding window, outside tree clipping. */
+.ofp-preview {
+	position: fixed;
+	z-index: var(--layer-tooltip, 100);
+	pointer-events: none;
+	width: max-content;
+	max-width: min(350px, calc(100vw - 16px));
+	max-height: calc(100vh - 16px);
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	color: var(--text-normal);
+	background-color: var(--background-primary);
+	border: 1px solid var(--background-modifier-border-hover);
+	border-radius: var(--radius-m);
+	padding: 10px 13px;
+	font-size: var(--font-ui-small);
+	line-height: 1.45;
+	box-shadow: var(--shadow-s, 0 4px 16px rgba(0,0,0,.18));
+	animation: ofp-appear 150ms cubic-bezier(.2,.75,.3,1);
+}
+
+@keyframes ofp-appear {
+	from { opacity: 0; transform: translateY(3px); }
+	to { opacity: 1; transform: translateY(0); }
+}
+
+.ofp-current {
+	padding: 8px 12px;
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+	background: var(--background-secondary);
+	border-radius: var(--radius-s);
+	overflow-wrap: anywhere;
+}
+
+.ofp-detail-title {
+	font-weight: var(--font-semibold);
+	font-variant-numeric: tabular-nums;
+}
+.ofp-detail-reason {
+	color: var(--text-normal);
+	margin-top: 1px;
+}
+.ofp-detail-source {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	padding-top: 4px;
+}
+.ofp-row-track.ofp-modal-track {
+	height: 5px;
+	margin-block: 8px 16px;
+}
+
+/* Review pane */
+.workspace-leaf-content .view-content.ofp-view, .ofp-view {
+	display: flex;
+	flex-direction: column;
 	padding: var(--size-4-2) var(--size-4-3);
+	container-type: inline-size;
 }
 
-.ofp-toolbar {
+.ofp-toolbar, .ofp-search-wrap, .ofp-search-toggles, .ofp-next, .ofp-row-top {
 	display: flex;
 	align-items: center;
 	gap: var(--size-4-1);
+}
+
+.ofp-toolbar, .ofp-search-wrap, .ofp-next {
 	margin-bottom: var(--size-4-2);
 }
 
-.ofp-toolbar .dropdown {
-	flex: 1 1 auto;
-	min-width: 0;
-}
-
-.ofp-search-wrap {
-	display: flex;
-	align-items: center;
-	gap: 2px;
-	margin-bottom: var(--size-4-2);
-}
-
-.ofp-search {
+.ofp-toolbar .dropdown, .ofp-search-wrap .ofp-search {
 	flex: 1 1 auto;
 	min-width: 0;
 }
 
 .ofp-search-toggles {
-	display: flex;
 	gap: 2px;
 }
 
-.ofp-toggle.is-active {
+.ofp-next {
+	flex-wrap: wrap;
+}
+
+.ofp-next .ofp-chip {
+	box-shadow: none;
+	height: auto;
+	padding: 3px 8px;
+	font-size: var(--font-ui-smaller);
+	line-height: 1.45;
+	color: var(--text-muted);
+	background-color: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 999px;
+	white-space: normal;
+	text-align: start;
+	transition: color 140ms, background-color 140ms;
+}
+
+.ofp-next .ofp-chip:hover {
+	color: var(--text-normal);
 	background-color: var(--background-modifier-hover);
+}
+
+.ofp-toggle.is-active, .ofp-toolbar-btn.is-active, .ofp-next .ofp-chip[aria-pressed="true"] {
+	background-color: var(--background-modifier-active-hover);
 	color: var(--text-accent);
+	border-color: var(--text-accent);
 }
 
 .ofp-stats {
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
-	margin-bottom: var(--size-4-2);
-	min-height: 1em;
+	line-height: 1.5;
+	font-variant-numeric: tabular-nums;
+	padding: 0 2px var(--size-4-2);
+	border-bottom: 1px solid var(--background-modifier-border);
 }
 
-.ofp-row {
-	padding: var(--size-4-1) var(--size-4-2);
+.ofp-list {
+	min-height: 0;
+	flex: 1;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	padding-top: 4px;
+}
+
+.ofp-row, .ofp-group-header {
+	padding: 7px 8px;
 	border-radius: var(--radius-s);
-	cursor: pointer;
+	cursor: var(--cursor-link);
+	content-visibility: auto;
+	contain-intrinsic-size: auto 56px;
 }
 
-.ofp-row:hover {
+.ofp-row:hover, .ofp-group-header:hover {
 	background-color: var(--background-modifier-hover);
 }
 
-.ofp-row.is-selected,
-.ofp-group-header.is-selected {
+.ofp-row.is-selected, .ofp-group-header.is-selected {
 	background-color: var(--background-modifier-active-hover);
-	color: var(--text-normal);
+}
+
+.ofp-list [role="treeitem"]:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -2px;
+}
+
+.ofp-row[aria-level="2"] {
+	margin-inline-start: var(--size-4-3);
 }
 
 .ofp-row-top {
-	display: flex;
-	align-items: baseline;
-	justify-content: space-between;
 	gap: var(--size-4-2);
+}
+
+.ofp-row-name, .ofp-row-path, .ofp-row-reason {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .ofp-row-name {
 	flex: 1;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
 	font-size: var(--font-ui-small);
 }
 
@@ -110,70 +258,60 @@
 	font-size: var(--font-ui-smaller);
 	font-variant-numeric: tabular-nums;
 	white-space: nowrap;
+	cursor: help;
 }
 
 .ofp-row-menu {
 	flex: 0 0 auto;
-	width: var(--icon-size, 18px);
-	height: var(--icon-size, 18px);
+	width: 18px;
+	height: 18px;
 	padding: 1px;
 	opacity: 0;
+	transition: opacity 130ms;
 }
 
-.ofp-row:hover .ofp-row-menu,
-.ofp-row:focus-within .ofp-row-menu,
-.ofp-row-menu:focus-visible {
+:is(.ofp-row, .ofp-group-header):is(:hover, :focus-within) .ofp-row-menu {
 	opacity: 1;
 }
 
-@media (hover: none) {
+@media (hover: none), (pointer: coarse) {
 	.ofp-row-menu {
 		opacity: 1;
+		height: 32px;
+		width: 32px;
 	}
+	.ofp-next .ofp-chip {
+		min-height: 32px;
+	}
+}
+
+.ofp-row-reason, .ofp-row-path {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.4;
 }
 
 .ofp-row-path {
 	color: var(--text-faint);
-	font-size: var(--font-ui-smaller);
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
+}
+.ofp-row-path:empty {
+	display: none;
 }
 
 .ofp-row-track {
-	height: var(--ofp-thickness, 2px);
-	min-height: 1px;
-	border-radius: 999px;
-	background-color: rgba(var(--mono-rgb-100), 0.12);
-	overflow: hidden;
-	margin-top: 3px;
-}
-
-.ofp-row-fill {
-	height: 100%;
-	border-radius: inherit;
+	margin-top: 5px;
 }
 
 .ofp-group-header {
-	display: flex;
-	align-items: center;
-	gap: var(--size-4-1);
-	padding: var(--size-4-1) var(--size-4-2);
-	margin-top: var(--size-4-1);
-	border-radius: var(--radius-s);
-	cursor: pointer;
+	margin-top: 6px;
 	color: var(--text-muted);
-	font-size: var(--font-ui-small);
 	font-weight: var(--font-semibold);
-}
-
-.ofp-group-header:hover {
-	background-color: var(--background-modifier-hover);
+	contain-intrinsic-size: auto 32px;
 }
 
 .ofp-group-chevron {
 	display: flex;
-	transition: transform 100ms ease;
+	transition: transform 120ms ease;
 }
 
 .ofp-group-chevron svg {
@@ -185,17 +323,24 @@
 	transform: rotate(-90deg);
 }
 
-.ofp-group-meta {
-	margin-inline-start: auto;
-	font-weight: var(--font-normal);
-	font-size: var(--font-ui-smaller);
-	font-variant-numeric: tabular-nums;
+@container (width < 245px) {
+	.ofp-search-wrap { flex-wrap: wrap; }
+	.ofp-search-wrap .ofp-search { flex-basis: 100%; }
+	.ofp-row-top { flex-wrap: wrap; gap: 3px 6px; }
+	.ofp-row-name { flex-basis: 100%; }
 }
 
-.ofp-empty {
-	color: var(--text-faint);
-	text-align: center;
-	padding: var(--size-4-8) 0;
+/* Respect both the plugin toggle and the operating system. */
+.ofp-no-motion :is(.ofp-bar, .ofp-row-track, .ofp-fill, .ofp-distribution, .ofp-chip, .ofp-group-chevron, .ofp-preview, .ofp-row-menu) {
+	animation: none;
+	transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	:is(.ofp-bar, .ofp-row-track, .ofp-fill, .ofp-distribution, .ofp-next .ofp-chip, .ofp-group-chevron, .ofp-preview, .ofp-row-menu) {
+		animation: none;
+		transition: none;
+	}
 }
 
 /* ---------- settings ---------- */
@@ -239,4 +384,22 @@
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 	margin-inline-end: var(--size-4-1);
+}
+
+.ofp-folder-rule .setting-item-control {
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.ofp-folder-rule .setting-item-control .search-input-container {
+	flex-basis: 100%;
+}
+
+.ofp-folder-rule .setting-item-control select.dropdown {
+	max-width: 16em;
+	flex: 1 1 auto;
+}
+
+.ofp-folder-rule .setting-item-control input[type="text"] {
+	min-width: 10em;
 }
